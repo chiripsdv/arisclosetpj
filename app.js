@@ -30,7 +30,7 @@ function migrate() {
   const def = { propietaria: { seeAllSales: true, canSeeCost: true, canSeeProfit: true }, admin: { seeAllSales: true, canSeeCost: false, canSeeProfit: false }, vendedor: { seeAllSales: false, canSeeCost: false, canSeeProfit: false } };
   Object.entries(DB.roles).forEach(([k, r]) => { const d = def[k] || def.vendedor; ["seeAllSales", "canSeeCost"].forEach(f => { if (r[f] === undefined) r[f] = d[f]; }); });
   // La propietaria siempre lo ve todo
-  Object.assign(DB.roles.propietaria, { views: NAV_KEYS.slice(), seeAllSales: true, canSeeCost: true, canSeeProfit: true, canStockIn: true, canExpense: true, canEditCatalog: true, canUsers: true, canVoid: true, maxDisc: 100 });
+  Object.assign(DB.roles.propietaria, { views: NAV_KEYS.filter(k => k !== "creditos"), seeAllSales: true, canSeeCost: true, canSeeProfit: true, canStockIn: true, canExpense: true, canEditCatalog: true, canUsers: true, canVoid: true, maxDisc: 100 });
   ensureCodes();
 }
 // Código de barras por variante: 7 dígitos, determinístico para los datos de ejemplo
@@ -122,7 +122,7 @@ function errMsg(e) {
   if (/stock_check|stock >= 0/i.test(m)) return "No hay stock suficiente";
   return m.replace(/^.*?ERROR:\s*/, "") || "Algo salió mal";
 }
-const emptyDB = () => ({ settings: { store: "Ari's Closet", currency: "C$", lowStock: 2, minMargin: 5, waCountry: "505", relay: DEFAULT_RELAY, paper: "80", rcLogo: true, rcAddress: "", rcPhone: "", rcRuc: "", rcFooter: "" }, users: [], roles: {}, partners: [], categories: [], brands: [], payMethods: [], expenseCats: [], discountCodes: [], products: [], sales: [], expenses: [], moves: [] });
+const emptyDB = () => ({ settings: { store: "Ari's Closet", currency: "C$", lowStock: 2, minMargin: 5, waCountry: "505", relay: DEFAULT_RELAY, paper: "80", rcLogo: true, rcAddress: "", rcPhone: "", rcRuc: "", rcFooter: "" }, users: [], roles: {}, partners: [], categories: [], brands: [], payMethods: [], expenseCats: [], discountCodes: [], products: [], sales: [], expenses: [], moves: [], credits: [], customers: [] });
 const photoUrl = (path) => path ? sb.storage.from("product-photos").getPublicUrl(path).data.publicUrl : null;
 const one = (x) => Array.isArray(x) ? x[0] : x;
 const ROLE_ORDER = ["propietaria", "admin", "vendedor"];
@@ -140,6 +140,7 @@ async function loadExpenses(sinceDay) {
 }
 // Lee todo lo que el rol puede ver y lo deja con la misma forma que usa la app
 async function cloudLoad() {
+  let credR = { cr: [], cu: [] };
   const since = new Date(); since.setDate(since.getDate() - 62); const sinceDay = dayOf(since);
   const [roles, profiles, st, partners, cats, brands, pays, ecats, codes, prods, sales, moves, exps] = await Promise.all([
     sbq(sb.from("roles").select("*")),
@@ -155,7 +156,8 @@ async function cloudLoad() {
     loadSales(sinceDay),
     sbAll(() => sb.from("stock_moves").select("*, sales(number)").gte("created_at", since.toISOString()).order("id")),
     loadExpenses(sinceDay),
-    cashRefresh()
+    cashRefresh(),
+    loadCredits().then(r => { credR = r; })
   ]);
   const D = emptyDB();
   roles.sort((a, b) => ROLE_ORDER.indexOf(a.key) - ROLE_ORDER.indexOf(b.key)).forEach(r => {
@@ -178,7 +180,7 @@ async function cloudLoad() {
     returns: (s.sale_returns || []).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(r => ({ id: r.id, at: r.created_at, day: r.day, by: r.user_id, reason: r.reason, refund: r.refund_method, amount: +r.amount, items: (r.items || []).map(x => ({ key: x.sale_item_id, qty: +x.qty, amount: +x.amount })) })) })).map(applyReturns);
   D.moves = moves.map(m => ({ id: m.id, at: m.created_at, vid: m.variant_id, partner: m.partner_id, type: m.type, qty: m.qty, by: m.user_id, ref: m.sales ? m.sales.number : null, note: m.note }));
   D.expenses = exps.map(e => ({ id: e.id, at: e.created_at, day: e.day, cat: CL.ecatName[e.category_id] || "", amount: +e.amount, note: e.note, partner: e.partner_id || "shared", by: e.user_id, receipt: e.receipt_path, spreadQty: e.spread_qty || null, spreadUnit: e.spread_unit || null, spreadFrom: e.spread_from || null }));
-  // Variantes de productos dados de baja: siguen apareciendo en ventas y kárdex
+  mapCredits(D, credR);
   DB = D;
   if (me) { const fresh = DB.users.find(u => u.id === me.id); if (!fresh || !fresh.active || !DB.roles[fresh.role]) { me = null; CL.pending = fresh || {}; return cloudPending(); } me = fresh; }
 }
@@ -210,7 +212,7 @@ function cloudSubscribe() {
   const on = (ch, table) => ch.on("postgres_changes", { event: "*", schema: "public", table }, (p) => { if (table === "sales" && p.eventType === "INSERT" && p.new && p.new.id) CL.newSales.push(p.new.id); cloudSoon(); });
   CL.rt = ["sales", "variants", "expenses"].reduce(on, sb.channel("tienda")).subscribe();
   // La caja va en otro canal: si falta el script 0008, no afecta al resto
-  const extra = [...(CL.noCash ? [] : ["cash_sessions", "cash_moves"]), ...(CL.noReturns ? [] : ["sale_returns"])];
+  const extra = [...(CL.noCash ? [] : ["cash_sessions", "cash_moves"]), ...(CL.noReturns ? [] : ["sale_returns"]), ...(CL.noCredit ? [] : ["credits", "credit_payments"])];
   if (extra.length) CL.rtCash = extra.reduce((ch, table) => ch.on("postgres_changes", { event: "*", schema: "public", table }, () => cloudSoon()), sb.channel("caja")).subscribe();
 }
 function cloudUnsubscribe() { if (CL.rt) { sb.removeChannel(CL.rt); CL.rt = null; } if (CL.rtCash) { sb.removeChannel(CL.rtCash); CL.rtCash = null; } }
@@ -332,8 +334,8 @@ const I = {
   install: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="2" width="12" height="20" rx="3"/><path d="M12 7v7M9 11l3 3 3-3"/></svg>',
   wa: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2zm0 18.2a8.2 8.2 0 0 1-4.2-1.2l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2zm4.5-6.1c-.2-.1-1.5-.7-1.7-.8s-.4-.1-.6.1-.6.8-.8 1-.3.2-.5.1a6.7 6.7 0 0 1-3.3-2.9c-.3-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5a1 1 0 0 0-.7.3 3 3 0 0 0-.9 2.2 5.2 5.2 0 0 0 1.1 2.8 12 12 0 0 0 4.6 4.1c1.7.7 2.4.8 3.2.7a2.8 2.8 0 0 0 1.8-1.3 2.2 2.2 0 0 0 .2-1.3c-.1-.1-.3-.2-.5-.3z"/></svg>'
 };
-const NAV_KEYS = ["panel", "venta", "inventario", "gastos", "reportes", "catalogos", "usuarios"];
-const NAV = [["panel","Panel"],["venta","Vender"],["inventario","Inventario"],["gastos","Gastos"],["reportes","Reportes"],["catalogos","Configuración"],["usuarios","Usuarios"]];
+const NAV_KEYS = ["panel", "venta", "creditos", "inventario", "gastos", "reportes", "catalogos", "usuarios"];
+const NAV = [["panel","Panel"],["venta","Vender"],["creditos","Créditos"],["inventario","Inventario"],["gastos","Gastos"],["reportes","Reportes"],["catalogos","Configuración"],["usuarios","Usuarios"]];
 
 /* ---------- Render raíz ---------- */
 const app = $("#app");
@@ -364,7 +366,7 @@ function render() {
       </div>
     </aside>
     <div class="main">
-      ${({ panel: panelView, venta: ventaView, inventario: invView, gastos: gastosView, reportes: repView, catalogos: catView, usuarios: usersView })[v]()}
+      ${({ panel: panelView, venta: ventaView, creditos: creditsView, inventario: invView, gastos: gastosView, reportes: repView, catalogos: catView, usuarios: usersView })[v]()}
     </div>
     <div class="dock">
       ${v === "venta" && S.cart.length ? cartBarHTML() : ""}
@@ -410,8 +412,8 @@ function tabViews() {
   const all = NAV.filter(([k]) => role().views.includes(k));
   return all.length > 5 ? { main: all.slice(0, 4), more: all.slice(4) } : { main: all, more: [] };
 }
-const SHEET_TONE = { panel: "t-rose", venta: "t-rose", inventario: "t-gold", gastos: "t-sage", reportes: "t-berry", catalogos: "t-gold", usuarios: "t-sage" };
-const SHEET_SUB = { reportes: "Ventas, utilidad y socios", catalogos: "Tienda, recibo y listas", usuarios: "Equipo, roles y permisos", gastos: "Registrar y revisar", inventario: "Stock y productos" };
+const SHEET_TONE = { creditos: "t-berry", panel: "t-rose", venta: "t-rose", inventario: "t-gold", gastos: "t-sage", reportes: "t-berry", catalogos: "t-gold", usuarios: "t-sage" };
+const SHEET_SUB = { creditos: "Fiado, abonos y saldos", reportes: "Ventas, utilidad y socios", catalogos: "Tienda, recibo y listas", usuarios: "Equipo, roles y permisos", gastos: "Registrar y revisar", inventario: "Stock y productos" };
 // Hoja que sube desde abajo, como en las apps nativas
 function moreSheet() {
   const v = view(), low = lowStock().length;
@@ -614,7 +616,7 @@ function saleDetailModal(id) {
       ${showCost ? `<div><span>Costo de la mercadería</span><span>${money(cost)}</span></div><div><span>Margen</span><span style="color:var(--green);font-weight:600">${money(x.total - cost)} · ${x.total ? Math.round((x.total - cost) / x.total * 100) : 0} %</span></div>` : ""}
     </div>
     ${split.length > 1 ? `<div class="split">${split.map(o => `<span class="who">${pDot(o.p.id)}${esc(o.p.name)} <b>${money(o.v.total)}</b></span>`).join("")}</div>` : ""}
-    <div class="ticket-actions"><button class="btn" data-act="print" data-sale="${x.id}">${I.print} Reimprimir</button><button class="btn red" data-act="reticket" data-sale="${x.id}">${I.wa} Enviar factura</button>${can("canVoid") && x.status === "cerrada" && !(CLOUD && CL.noReturns) ? `<button class="btn" data-act="return" data-sale="${x.id}">${LI("circle-off")} Devolver piezas</button>` : ""}${can("canVoid") && x.status === "cerrada" && !x.refunded ? `<button class="btn ghost" data-act="void" data-sale="${x.id}">Anular venta</button>` : ""}</div>
+    <div class="ticket-actions"><button class="btn" data-act="print" data-sale="${x.id}">${I.print} Reimprimir</button><button class="btn red" data-act="reticket" data-sale="${x.id}">${I.wa} Enviar factura</button>${creditBySale(x.id) ? `<button class="btn" data-credit="${creditBySale(x.id).id}">${LI("hand-coins")} Ver crédito</button>` : ""}${can("canVoid") && x.status === "cerrada" && !(CLOUD && CL.noReturns) && !creditBySale(x.id) ? `<button class="btn" data-act="return" data-sale="${x.id}">${LI("circle-off")} Devolver piezas</button>` : ""}${can("canVoid") && x.status === "cerrada" && !x.refunded ? `<button class="btn ghost" data-act="void" data-sale="${x.id}">Anular venta</button>` : ""}</div>
     ${(x.returns || []).length ? `<div class="pl-grp">Devoluciones</div><div class="cz-moves">${x.returns.map(r => `<div class="cz-mv"><span>${r.items.reduce((a, it) => a + it.qty, 0)} ${r.items.reduce((a, it) => a + it.qty, 0) === 1 ? "pieza" : "piezas"} · ${esc(r.reason || "sin motivo")}<small>${fmtD(r.at)} ${fmtT(r.at)} · ${esc(userById(r.by).name)} · ${REFUND[r.refund] || r.refund}</small></span><b class="neg">− ${money(r.amount)}</b></div>`).join("")}</div>` : ""}`);
 }
 // Anular: devuelve las prendas al stock y la venta deja de contar en caja y reportes
@@ -755,7 +757,7 @@ function cartFootHTML() {
       ${S.disc ? `<div class="hint">Aplicado: ${S.disc.type === "codigo" ? "código " + esc(S.disc.code) + " (" + S.disc.pct + " %)" : S.disc.pct + " %" + (S.disc.type === "pin" ? " autorizado por " + esc(userById(S.disc.by).name) : "")} · <a href="#" data-act="nodisc" style="color:var(--red);font-weight:600">quitar</a></div>` : ""}
     </div>
     <div class="totals"><div><span>Subtotal</span><span>${money(subtotal)}</span></div>${amount ? `<div class="d"><span>Descuento ${S.disc.pct} %</span><span>− ${money(amount)}</span></div>` : ""}</div>
-    <div class="pay">${DB.payMethods.map(m => `<button data-pay="${esc(m)}" class="${S.pay === m ? "on" : ""}">${m === "Efectivo" ? I.cash : m === "Tarjeta" ? I.card : I.transfer}<span>${esc(m)}</span></button>`).join("")}</div>
+    <div class="pay">${DB.payMethods.filter(m => !isCreditPay(m) || creditOn()).map(m => `<button data-pay="${esc(m)}" class="${S.pay === m ? "on" : ""}">${m === "Efectivo" ? I.cash : m === "Tarjeta" ? I.card : isCreditPay(m) ? LI("hand-coins") : I.transfer}<span>${esc(m)}</span></button>`).join("")}</div>
     <button class="cobrar" data-act="cobrar" ${!S.cart.length ? "disabled" : ""}><span>Cobrar</span><span>${money(total)}</span></button>`;
 }
 function cartHTML() {
@@ -812,6 +814,7 @@ function checkMargin() {
 function cobrar() {
   if (!S.cart.length || !checkMargin()) return;
   { const c = cashNow(); if (c && !c.open) return cashOpenModal(() => cobrar()); }
+  if (isCreditPay(S.pay)) return creditOn() ? creditSaleModal() : toast("La venta a crédito necesita la versión conectada", true);
   if (CLOUD) return cobrarCloud();
   const { subtotal, amount, total } = cartCalc();
   const now = new Date();
@@ -851,7 +854,7 @@ function ticketText(s) {
   s.items.forEach(i => L.push(`${i.qty} x ${i.name} ${i.size} ${i.color}`.slice(0, 32), `${money(i.price * i.qty)}`.padStart(32)));
   L.push("".padEnd(32, "-"), `Subtotal ${money(s.subtotal)}`.padStart(32));
   if (s.discount) L.push(`Descuento ${s.discount.pct}% -${money(s.discount.amount)}`.padStart(32));
-  L.push(`TOTAL ${money(s.total)}`.padStart(32), `Pago: ${s.pay}`, "", "¡Gracias por tu compra!", "Encontrá tu estilo único");
+  L.push(`TOTAL ${money(s.total)}`.padStart(32), `Pago: ${s.pay}`, ...creditText(creditBySale(s.id)), "", "¡Gracias por tu compra!", "Encontrá tu estilo único");
   return L.join("\n");
 }
 // Recibo para impresora térmica de rollo (80 mm o 58 mm)
@@ -878,6 +881,7 @@ function receiptHTML(s) {
     ${s.discount ? line(`Descuento ${s.discount.pct} %${s.discount.type === "codigo" ? " (" + esc(s.discount.code) + ")" : ""}`, "− " + money(s.discount.amount)) : ""}
     ${line("TOTAL", money(s.total), "rc-total")}
     ${line("Forma de pago", esc(s.pay))}
+    ${receiptCreditHTML(s)}
     <div class="rc-sep"></div>
     <div class="rc-foot">${esc(st.rcFooter || "").replace(/\n/g, "<br>")}</div>
     ${st.rcLogo ? "" : `<div class="rc-tag">Encontrá tu estilo único</div>`}
@@ -914,13 +918,13 @@ async function shareTicket(id) {
   const s = DB.sales.find(x => x.id === id); if (!s) return;
   try { await navigator.share({ title: `${DB.settings.store} · Factura #${s.n}`, text: ticketText(s) }); } catch {}
 }
-function printTicket(id) {
-  const s = DB.sales.find(x => x.id === id); if (!s) return;
+function printTicket(id) { const s = DB.sales.find(x => x.id === id); if (s) printHTML(receiptHTML(s)); }
+function printHTML(html) {
   const w = DB.settings.paper === "58" ? 58 : 80;
-  $("#print-root").innerHTML = receiptHTML(s);
+  $("#print-root").innerHTML = html;
   const go = () => {
     // Mide el recibo para que la página tenga su largo exacto (la impresora corta al final)
-    const probe = document.createElement("div"); probe.className = "rc-probe"; probe.innerHTML = receiptHTML(s); document.body.appendChild(probe);
+    const probe = document.createElement("div"); probe.className = "rc-probe"; probe.innerHTML = html; document.body.appendChild(probe);
     const mm = Math.ceil(probe.firstElementChild.getBoundingClientRect().height * 25.4 / 96) + 4; probe.remove();
     setPage(`@page{size:${w}mm ${Math.max(60, mm)}mm;margin:0}`);
     window.print();
@@ -1096,6 +1100,233 @@ function newProdModal() {
   codeFieldKeys();
 }
 
+/* ---------- Créditos (fiado): prima, cuotas, abonos y estado de cuenta ---------- */
+const creditOn = () => CLOUD && !CL.noCredit;
+const isCreditPay = (m) => /^cr[eé]dito$/i.test(m || "");
+const FREQ = { semanal: "semanal", quincenal: "quincenal", mensual: "mensual" };
+const FREQ_PL = { semanal: "semanales", quincenal: "quincenales", mensual: "mensuales" };
+const dShort = (d) => new Date(d + "T12:00:00").toLocaleDateString("es", { day: "2-digit", month: "short", year: "2-digit" }).replace(".", "");
+// Mismo cálculo que la base: cuotas iguales y la última absorbe el redondeo
+function creditPlan(financed, n, freq, first) {
+  const out = []; let acc = 0;
+  for (let i = 1; i <= n; i++) {
+    const amt = i === n ? Math.round((financed - acc) * 100) / 100 : Math.round(financed / n * 100) / 100; acc += amt;
+    const due = freq === "mensual" ? addMonthsS(first, i - 1) : addDaysS(first, (freq === "semanal" ? 7 : 15) * (i - 1));
+    out.push({ n: i, due, amount: amt, paid: 0 });
+  }
+  return out;
+}
+// Estado calculado de un crédito
+function creditState(c) {
+  const t = today(), paid = c.cuotas.reduce((a, q) => a + q.paid, 0), balance = Math.round((c.financed - paid) * 100) / 100;
+  const open = c.cuotas.filter(q => q.paid < q.amount - 0.001), next = open[0] || null;
+  const late = open.filter(q => q.due < t), overdue = late.reduce((a, q) => a + q.amount - q.paid, 0);
+  const daysLate = late.length ? Math.round((Date.parse(t + "T12:00:00") - Date.parse(late[0].due + "T12:00:00")) / 864e5) : 0;
+  const key = c.status === "pagado" || balance <= 0 ? "pagado" : c.status === "anulado" ? "anulado" : late.length ? "atrasado" : next && next.due === t ? "hoy" : "aldia";
+  return { paid, balance, next, overdue, daysLate, key, done: c.cuotas.length - open.length };
+}
+const creditChip = (c, st = creditState(c)) => st.key === "pagado" ? `<span class="chip green">Pagado</span>` : st.key === "anulado" ? `<span class="chip">Anulado</span>`
+  : st.key === "atrasado" ? `<span class="chip red">Atrasado ${st.daysLate} ${st.daysLate === 1 ? "día" : "días"}</span>` : st.key === "hoy" ? `<span class="chip warn">Vence hoy</span>` : `<span class="chip">Al día</span>`;
+const creditBySale = (sid) => (DB.credits || []).find(c => c.saleId === sid) || null;
+async function loadCredits() {
+  try {
+    const [cr, cu] = await Promise.all([
+      sbq(sb.from("credits").select("*, customers(*), credit_installments(*), credit_payments(*), sales(number, created_at, seller_id)").neq("status", "anulado").order("created_at")),
+      sbq(sb.from("customers").select("*").eq("active", true).order("name"))]);
+    CL.noCredit = false; return { cr, cu };
+  } catch (e) { if (!/credits|customers|relation|PGRST|42P01/i.test(String(e && (e.message || e.code)))) throw e; CL.noCredit = true; return { cr: [], cu: [] }; }
+}
+function mapCredits(D, { cr, cu }) {
+  D.customers = cu.map(x => ({ id: x.id, name: x.name, phone: x.phone || "", note: x.note || "" }));
+  D.credits = cr.map(c => { const cust = one(c.customers) || {}, sale = one(c.sales) || {};
+    return { id: c.id, n: +c.number, saleId: c.sale_id, saleN: sale.number ? +sale.number : null, saleAt: sale.created_at || c.created_at, seller: sale.seller_id || c.created_by,
+      customer: { id: cust.id, name: cust.name || "—", phone: cust.phone || "" }, total: +c.total, down: +c.down_payment, downMethod: c.down_method, financed: +c.financed,
+      installments: c.installments, frequency: c.frequency, firstDue: c.first_due, status: c.status, at: c.created_at, by: c.created_by,
+      cuotas: (c.credit_installments || []).sort((a, b) => a.n - b.n).map(q => ({ n: q.n, due: q.due_date, amount: +q.amount, paid: +q.paid })),
+      payments: (c.credit_payments || []).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(p => ({ id: p.id, n: +p.number, amount: +p.amount, method: p.method, note: p.note, balanceAfter: +p.balance_after, by: p.user_id, at: p.created_at })) }; });
+}
+// --- Venta a crédito ---
+function creditSaleModal() {
+  const { total } = cartCalc(), pays = DB.payMethods.filter(m => !isCreditPay(m));
+  const first = addDaysS(today(), 15);
+  modal(`<div class="modal-h"><div class="mh-t"><span class="ct-ico sm t-berry">${LI("hand-coins")}</span><div><h3>Venta a crédito</h3><div class="hint">Total de la venta ${money(total)}</div></div></div><button class="btn icon ghost" data-close>${I.x}</button></div>
+    <form id="f" class="form">
+      <datalist id="custList">${(DB.customers || []).map(c => `<option value="${esc(c.name)}">${esc(c.phone)}</option>`).join("")}</datalist>
+      <div class="field"><label>Clienta</label><input name="cname" list="custList" required autocomplete="off" placeholder="Nombre y apellido"></div>
+      <div class="field"><label>Teléfono (WhatsApp)</label><input name="cphone" type="tel" inputmode="numeric" placeholder="8888 8888"></div>
+      <div class="full cr-cust" id="crCust" hidden></div>
+      <div class="field"><label>Prima (opcional)</label><input name="down" type="number" min="0" step="0.01" value="0" inputmode="decimal"></div>
+      <div class="field"><label>Prima pagada con</label><select name="dmethod">${pays.map(m => `<option>${esc(m)}</option>`).join("")}</select></div>
+      <div class="full cr-plan-in"><div class="field"><label>Cuotas</label><input name="n" type="number" min="1" max="52" value="2" required inputmode="numeric"></div>
+        <div class="field"><label>Frecuencia</label><select name="freq"><option value="semanal">Semanal</option><option value="quincenal" selected>Quincenal</option><option value="mensual">Mensual</option></select></div>
+        <div class="field"><label>Primera cuota</label><input name="first" type="date" value="${first}" min="${today()}" required></div></div>
+      <div class="full cr-plan" id="crPlan"></div>
+      <button class="btn dark lg full">${LI("hand-coins")} Registrar venta a crédito</button>
+    </form>`, f => {
+    const name = f.get("cname").trim(), phone = String(f.get("cphone") || "").replace(/\D/g, ""), cust = (DB.customers || []).find(c => c.name.toLowerCase() === name.toLowerCase());
+    const down = Math.max(0, Math.round((+f.get("down") || 0) * 100) / 100), n = Math.max(1, Math.min(52, Math.floor(+f.get("n") || 1)));
+    if (down >= total) { toast("La prima cubre todo: cobrala como venta de contado", true); return false; }
+    return cobrarCredit({ customer: cust ? { id: cust.id, phone } : { name, phone }, custName: cust ? cust.name : name, phone: phone || (cust ? cust.phone : ""), down, dmethod: f.get("dmethod"), n, freq: f.get("freq"), first: f.get("first") });
+  });
+  const upd = () => {
+    const f = $("#f"); if (!f) return;
+    const down = Math.max(0, +f.down.value || 0), n = Math.max(1, Math.min(52, Math.floor(+f.n.value || 1))), fin = Math.round((total - down) * 100) / 100;
+    f.dmethod.closest(".field").style.opacity = down > 0 ? 1 : .45;
+    if (fin <= 0) { $("#crPlan").innerHTML = `<div class="err">La prima cubre todo el total.</div>`; return; }
+    const plan = creditPlan(fin, n, f.freq.value, f.first.value || today());
+    $("#crPlan").innerHTML = `<div class="cr-plan-h"><span>${down ? `Prima ${money(down)} · ` : ""}Financiado <b>${money(fin)}</b></span><span>${n} ${n === 1 ? "cuota" : "cuotas " + FREQ_PL[f.freq.value]}</span></div>
+      <div class="cr-plan-list">${plan.map(q => `<div><span class="cr-n">${q.n}</span><span>${dShort(q.due)}</span><b>${money(q.amount)}</b></div>`).join("")}</div>`;
+    const cust = (DB.customers || []).find(c => c.name.toLowerCase() === f.cname.value.trim().toLowerCase());
+    if (cust && !f.cphone.value) f.cphone.value = cust.phone;
+    const owed = cust ? (DB.credits || []).filter(c => c.customer.id === cust.id && c.status === "activo") : [];
+    $("#crCust").hidden = !cust; if (cust) $("#crCust").innerHTML = `${LI("circle-check")} Clienta registrada${owed.length ? ` · ya debe <b>${money(owed.reduce((a, c) => a + creditState(c).balance, 0))}</b> en ${owed.length} ${owed.length === 1 ? "crédito" : "créditos"}` : " · sin deudas"}`;
+  };
+  ["down", "n", "freq", "first", "cname"].forEach(k => { $("#f")[k].addEventListener("input", upd); $("#f")[k].addEventListener("change", upd); });
+  $("#f").freq.addEventListener("change", () => { const fq = $("#f").freq.value; $("#f").first.value = fq === "semanal" ? addDaysS(today(), 7) : fq === "mensual" ? addMonthsS(today(), 1) : addDaysS(today(), 15); upd(); });
+  upd();
+}
+async function cobrarCredit(o) {
+  const cart = S.cart.map(c => ({ ...c })), disc = S.disc;
+  const p_discount = !disc ? null : disc.type === "manual" ? { type: "manual", pct: disc.pct } : disc.type === "codigo" ? { type: "codigo", code: disc.code } : { type: "pin", pct: disc.pct, pin: disc.pin };
+  busy(true);
+  try {
+    const r = await sbq(sb.rpc("register_credit_sale", { p_items: cart.map(c => ({ variant_id: c.vid, qty: c.qty })), p_discount, p_customer: o.customer, p_down: o.down, p_down_method: o.down > 0 ? o.dmethod : null, p_installments: o.n, p_frequency: o.freq, p_first_due: o.first }));
+    const sale = { id: r.id, n: +r.number, at: r.created_at, day: today(), seller: me.id, items: cart, subtotal: +r.subtotal, total: +r.total, pay: "Crédito", status: "cerrada", phone: o.phone,
+      discount: disc ? { type: disc.type, pct: disc.pct, code: disc.code || null, by: disc.by || null, amount: +r.discount } : null };
+    DB.sales.push(sale);
+    DB.credits = DB.credits || [];
+    DB.credits.push({ id: r.credit_id, n: +r.credit_number, saleId: r.id, saleN: +r.number, saleAt: r.created_at, seller: me.id, customer: { id: r.customer_id, name: o.custName, phone: o.phone }, total: +r.total, down: o.down, downMethod: o.down > 0 ? o.dmethod : null,
+      financed: +r.financed, installments: o.n, frequency: o.freq, firstDue: o.first, status: "activo", at: r.created_at, by: me.id, cuotas: creditPlan(+r.financed, o.n, o.freq, o.first), payments: [] });
+    cart.forEach(c => { const x = varById(c.vid); if (x) x.v.stock -= c.qty; });
+    S.cart = []; S.disc = null; S.pay = "Efectivo"; S.cartOpen = false;
+    render(); setTimeout(() => showTicket(sale), 0); cloudSoon(1500);
+    return true;
+  } catch (e) { toast(errMsg(e), true); return false; } finally { busy(false); }
+}
+// Bloque del plan de pagos dentro de la factura impresa
+function receiptCreditHTML(s) {
+  const c = creditBySale(s.id); if (!c) return "";
+  const line = (l, r, cls = "") => `<div class="rc-row ${cls}"><span>${l}</span><span>${r}</span></div>`;
+  return `<div class="rc-sep"></div><div class="rc-c"><b>VENTA A CRÉDITO #${c.n}</b></div>
+    ${line("Cliente", esc(c.customer.name))}${c.customer.phone ? line("Teléfono", esc(c.customer.phone)) : ""}
+    ${c.down ? line(`Prima (${esc(c.downMethod || "")})`, money(c.down)) : ""}${line("Saldo financiado", money(c.financed))}
+    <div class="rc-c" style="margin-top:4px"><b>Plan de pagos · ${c.installments} ${c.installments === 1 ? "cuota" : "cuotas " + FREQ_PL[c.frequency]}</b></div>
+    ${c.cuotas.map(q => line(`${q.n}. ${dShort(q.due)}`, money(q.amount))).join("")}
+    <div class="rc-sign">Firma del cliente<br><br>_________________________</div>`;
+}
+function creditText(c) {
+  if (!c) return [];
+  return ["", `VENTA A CRÉDITO #${c.n}`, `Cliente: ${c.customer.name}`, ...(c.down ? [`Prima: ${money(c.down)}`] : []), `Financiado: ${money(c.financed)}`, `Plan de pagos (${c.installments} ${FREQ_PL[c.frequency] || ""}):`, ...c.cuotas.map(q => `${q.n}. ${dShort(q.due)}  ${money(q.amount)}`)];
+}
+// --- Documentos para imprimir o mandar (comprobante de abono y estado de cuenta) ---
+function docHead(title, sub) {
+  const st = DB.settings;
+  return `${st.rcLogo ? `<img class="rc-logo" src="icons/logo-receipt.png" alt="">` : `<div class="rc-store">${esc(st.store)}</div>`}
+    ${st.rcAddress ? `<div class="rc-c">${esc(st.rcAddress)}</div>` : ""}${st.rcPhone ? `<div class="rc-c">Tel. ${esc(st.rcPhone)}</div>` : ""}
+    <div class="rc-sep"></div><div class="rc-c"><b>${title}</b></div><div class="rc-c">${sub}</div><div class="rc-sep"></div>`;
+}
+function paymentDocHTML(c, p) {
+  const line = (l, r, cls = "") => `<div class="rc-row ${cls}"><span>${l}</span><span>${r}</span></div>`, st = creditState(c);
+  const prev = Math.round((p.balanceAfter + p.amount) * 100) / 100, d = new Date(p.at);
+  return `<div class="receipt ${DB.settings.paper === "58" ? "w58" : "w80"}">${docHead(`COMPROBANTE DE ABONO #${p.n}`, `${d.toLocaleDateString("es", { day: "2-digit", month: "2-digit", year: "numeric" })} · ${d.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" })}`)}
+    ${line("Cliente", esc(c.customer.name))}${line("Crédito", `#${c.n} · Factura #${c.saleN || "—"}`)}${line("Recibió", esc(userById(p.by).name))}
+    <div class="rc-sep"></div>${line("Saldo anterior", money(prev))}${line(`Abono (${esc(p.method)})`, "− " + money(p.amount))}${line("SALDO ACTUAL", money(p.balanceAfter), "rc-total")}
+    ${p.balanceAfter <= 0 ? `<div class="rc-c" style="margin-top:6px"><b>¡CRÉDITO CANCELADO!</b></div>` : st.next ? line("Próxima cuota", `${dShort(st.next.due)} · ${money(st.next.amount - st.next.paid)}`) : ""}
+    ${p.note ? `<div class="rc-c">${esc(p.note)}</div>` : ""}<div class="rc-sep"></div><div class="rc-foot">¡Gracias por tu pago!</div></div>`;
+}
+function statementDocHTML(c) {
+  const line = (l, r, cls = "") => `<div class="rc-row ${cls}"><span>${l}</span><span>${r}</span></div>`, st = creditState(c), t = today();
+  return `<div class="receipt ${DB.settings.paper === "58" ? "w58" : "w80"}">${docHead("ESTADO DE CUENTA", new Date().toLocaleDateString("es", { day: "2-digit", month: "2-digit", year: "numeric" }))}
+    ${line("Cliente", esc(c.customer.name))}${line("Crédito", `#${c.n} · Factura #${c.saleN || "—"}`)}${line("Fecha de compra", dShort(dayOf(new Date(c.saleAt))))}
+    <div class="rc-sep"></div>${line("Total de la compra", money(c.total))}${c.down ? line("Prima", "− " + money(c.down)) : ""}${line("Financiado", money(c.financed))}${line("Abonado", "− " + money(st.paid))}
+    ${line("SALDO PENDIENTE", money(st.balance), "rc-total")}${st.overdue > 0 ? line("Vencido", money(st.overdue)) : ""}
+    <div class="rc-sep"></div><div class="rc-c"><b>Cuotas</b></div>
+    ${c.cuotas.map(q => line(`${q.n}. ${dShort(q.due)} ${q.paid >= q.amount - 0.001 ? "✓" : q.paid > 0 ? "(parcial)" : q.due < t ? "(vencida)" : ""}`, q.paid >= q.amount - 0.001 ? "pagada" : money(q.amount - q.paid))).join("")}
+    ${c.payments.length ? `<div class="rc-sep"></div><div class="rc-c"><b>Abonos</b></div>${c.payments.map(p => line(`#${p.n} ${dShort(dayOf(new Date(p.at)))}`, money(p.amount))).join("")}` : ""}
+    <div class="rc-sep"></div><div class="rc-foot">Cualquier consulta, escribinos.</div></div>`;
+}
+function paymentText(c, p) { const st = creditState(c); return [DB.settings.store.toUpperCase(), `Comprobante de abono #${p.n}`, new Date(p.at).toLocaleString("es"), `Cliente: ${c.customer.name}`, `Crédito #${c.n}`, "".padEnd(28, "-"), `Saldo anterior: ${money(p.balanceAfter + p.amount)}`, `Abono (${p.method}): ${money(p.amount)}`, `SALDO ACTUAL: ${money(p.balanceAfter)}`, ...(p.balanceAfter <= 0 ? ["¡Crédito cancelado! Gracias"] : st.next ? [`Próxima cuota: ${dShort(st.next.due)} · ${money(st.next.amount - st.next.paid)}`] : []), "", "¡Gracias por tu pago!"].join("\n"); }
+function statementText(c) { const st = creditState(c), t = today(); return [DB.settings.store.toUpperCase(), "ESTADO DE CUENTA", new Date().toLocaleDateString("es"), `Cliente: ${c.customer.name}`, `Crédito #${c.n} · Factura #${c.saleN || "—"}`, "".padEnd(28, "-"), `Total: ${money(c.total)}`, ...(c.down ? [`Prima: ${money(c.down)}`] : []), `Abonado: ${money(st.paid)}`, `SALDO PENDIENTE: ${money(st.balance)}`, ...(st.overdue > 0 ? [`Vencido: ${money(st.overdue)}`] : []), "", "Cuotas:", ...c.cuotas.map(q => `${q.n}. ${dShort(q.due)}  ${q.paid >= q.amount - 0.001 ? "pagada ✓" : money(q.amount - q.paid) + (q.due < t ? " (vencida)" : "")}`)].join("\n"); }
+function docModal(title, sub, html, text, phone) {
+  S.doc = { html, text, title };
+  modal(`<div class="modal-h"><div><h3>${title}</h3><div class="hint">${sub}</div></div><button class="btn icon ghost" data-close>${I.x}</button></div>
+    <div class="tk-wrap"><div class="rc-preview">${html}</div><div class="tk-side">
+      <div class="field"><label for="waPhone">WhatsApp de la clienta</label><div class="phone-in"><span>+${esc(DB.settings.waCountry)}</span><input id="waPhone" type="tel" inputmode="numeric" value="${esc(phone || "")}" placeholder="8888 8888"></div></div>
+      <div class="ticket-actions"><button class="btn red tk-wa" data-act="docwa">${I.wa} Enviar por WhatsApp</button>${navigator.share ? `<button class="btn" data-act="docshare">${I.share} Compartir</button>` : ""}<button class="btn ${navigator.share ? "" : "tk-span"}" data-act="docprint">${I.print} Imprimir</button></div>
+    </div></div>`);
+  $(".modal").classList.add("modal-tk");
+}
+function docWa() { let ph = ($("#waPhone") ? $("#waPhone").value : "").replace(/\D/g, ""); const cc = String(DB.settings.waCountry || "").replace(/\D/g, ""); if (ph && cc && !(ph.startsWith(cc) && ph.length > 8)) ph = cc + ph; window.open(`https://wa.me/${ph}?text=${encodeURIComponent(S.doc.text)}`, "_blank", "noopener"); }
+// --- Pantalla Créditos ---
+function creditsView() {
+  const all = DB.credits || [], t = today(), q = (S.crQ || "").trim().toLowerCase(), f = S.crF || "activos";
+  const act = all.filter(c => c.status === "activo"), sts = new Map(all.map(c => [c.id, creditState(c)]));
+  const porCobrar = act.reduce((a, c) => a + sts.get(c.id).balance, 0), vencido = act.reduce((a, c) => a + sts.get(c.id).overdue, 0);
+  const month = t.slice(0, 7), cobrado = all.flatMap(c => c.payments).filter(p => dayOf(new Date(p.at)).startsWith(month)).reduce((a, p) => a + p.amount, 0);
+  const clientes = new Set(act.map(c => c.customer.id)).size, late = act.filter(c => sts.get(c.id).key === "atrasado");
+  let list = f === "pagados" ? all.filter(c => c.status === "pagado") : f === "atrasados" ? late : act;
+  if (q) list = list.filter(c => (c.customer.name + " " + c.customer.phone + " #" + c.n + " #" + c.saleN).toLowerCase().includes(q));
+  list = list.slice().sort((a, b) => { const A = sts.get(a.id), B = sts.get(b.id); return (B.daysLate - A.daysLate) || ((A.next ? A.next.due : "9") .localeCompare(B.next ? B.next.due : "9")); });
+  return topbar("Créditos", `${act.length} ${act.length === 1 ? "activo" : "activos"} · por cobrar ${money(porCobrar)}`, cashChip()) + `
+  <div class="content">
+    <div class="kpis">
+      <div class="card kpi k1"><div class="lbl">Por cobrar</div><div class="val">${money(porCobrar)}</div><div class="foot">${clientes} ${clientes === 1 ? "clienta" : "clientas"} con saldo</div></div>
+      <div class="card kpi k3"><div class="lbl">Vencido</div><div class="val" style="color:${vencido ? "var(--red)" : "inherit"}">${money(vencido)}</div><div class="foot">${late.length} ${late.length === 1 ? "crédito atrasado" : "créditos atrasados"}</div></div>
+      <div class="card kpi k4"><div class="lbl">Cobrado este mes</div><div class="val">${money(cobrado)}</div><div class="foot">en abonos</div></div>
+      <div class="card kpi k2"><div class="lbl">Créditos</div><div class="val">${act.length}</div><div class="foot">${all.filter(c => c.status === "pagado").length} ya pagados</div></div>
+    </div>
+    <div class="panel-tools cr-tools"><div class="seg">${[["activos", "Activos"], ["atrasados", `Atrasados${late.length ? " · " + late.length : ""}`], ["pagados", "Pagados"]].map(([k, l]) => `<button data-crf="${k}" class="${f === k ? "on" : ""}">${l}</button>`).join("")}</div>
+      <div class="search cr-search">${I.search}<input id="crQ" placeholder="Buscar clienta, teléfono o número" value="${esc(S.crQ || "")}"></div></div>
+    <section class="card"><div class="exp-list">${list.map(c => { const st = sts.get(c.id), pct = c.financed ? Math.min(100, st.paid / c.financed * 100) : 100;
+      return `<div class="exp-row clickable cr-row" data-credit="${c.id}"><span class="avatar ${st.key === "atrasado" ? "red" : ""}">${esc(initials(c.customer.name))}</span>
+        <span class="exp-main"><b>${esc(c.customer.name)}</b><span class="exp-meta"><span class="hint">Crédito #${c.n} · Factura #${c.saleN || "—"} · ${st.done} de ${c.cuotas.length} cuotas</span>${creditChip(c, st)}</span>
+          <span class="cr-bar"><i style="width:${pct.toFixed(1)}%"></i></span>
+          ${st.next && c.status === "activo" ? `<small class="hint">Próxima: ${dShort(st.next.due)} · ${money(st.next.amount - st.next.paid)}</small>` : ""}</span>
+        <span class="cr-amt"><b>${money(st.balance)}</b><small>de ${money(c.financed)}</small></span></div>`; }).join("") || `<div class="empty">${f === "pagados" ? "Todavía no hay créditos pagados" : q ? "Sin resultados" : "No hay créditos " + (f === "atrasados" ? "atrasados 🎉" : "activos")}</div>`}</div></section>
+    <div class="hint">Para vender a crédito, elegí la forma de pago <b>Crédito</b> al cobrar.</div>
+  </div>`;
+}
+function creditDetailModal(id) {
+  const c = (DB.credits || []).find(x => x.id === id); if (!c) return;
+  const st = creditState(c), t = today();
+  modal(`<div class="modal-h"><div class="mh-t"><span class="avatar ${st.key === "atrasado" ? "red" : ""}" style="width:42px;height:42px">${esc(initials(c.customer.name))}</span><div><h3>${esc(c.customer.name)}</h3><div class="hint">Crédito #${c.n} · Factura #${c.saleN || "—"} · ${dShort(dayOf(new Date(c.saleAt)))}${c.customer.phone ? " · " + esc(c.customer.phone) : ""}</div></div></div><button class="btn icon ghost" data-close>${I.x}</button></div>
+    <div class="cr-sum"><div><small>Saldo</small><b>${money(st.balance)}</b></div><div><small>Abonado</small><b>${money(st.paid)}</b></div><div><small>Vencido</small><b class="${st.overdue ? "neg" : ""}">${money(st.overdue)}</b></div><div>${creditChip(c, st)}</div></div>
+    <div class="cz">
+      <div class="cz-row"><span>Total de la compra</span><b>${money(c.total)}</b></div>
+      ${c.down ? `<div class="cz-row"><span>Prima <small>${esc(c.downMethod || "")}</small></span><b>− ${money(c.down)}</b></div>` : ""}
+      <div class="cz-row"><span>Financiado <small>${c.installments} ${c.installments === 1 ? "cuota" : "cuotas " + FREQ_PL[c.frequency]}</small></span><b>${money(c.financed)}</b></div>
+    </div>
+    <div class="pl-grp">Plan de pagos</div>
+    <div class="cr-cuotas">${c.cuotas.map(q => { const ok = q.paid >= q.amount - 0.001, cls = ok ? "ok" : q.due < t ? "late" : q.paid > 0 ? "part" : q.due === t ? "today" : "";
+      return `<div class="cr-q ${cls}"><span class="cr-n">${q.n}</span><span class="cr-qd">${dShort(q.due)}<small>${ok ? "Pagada" : q.paid > 0 ? `Abonado ${money(q.paid)}` : q.due < t ? "Vencida" : q.due === t ? "Vence hoy" : "Pendiente"}</small></span><b>${money(q.amount)}</b></div>`; }).join("")}</div>
+    ${c.payments.length ? `<div class="pl-grp">Abonos</div><div class="cz-moves">${c.payments.slice().reverse().map(p => `<div class="cz-mv clickable" data-crpay="${c.id}|${p.id}"><span>Recibo #${p.n} · ${esc(p.method)}<small>${dShort(dayOf(new Date(p.at)))} ${fmtT(p.at)} · ${esc(userById(p.by).name)} · saldo ${money(p.balanceAfter)}</small></span><b>${money(p.amount)}</b></div>`).join("")}</div>` : ""}
+    <div class="cz-btns">${c.status === "activo" ? `<button class="btn dark" data-act="crpay" data-credit="${c.id}">${LI("hand-coins")} Registrar abono</button>` : ""}<button class="btn" data-act="crstatement" data-credit="${c.id}">${LI("receipt-text")} Estado de cuenta</button>${c.saleN ? `<button class="btn ghost" data-sale-detail="${c.saleId}">Ver factura</button>` : ""}</div>`);
+}
+function creditPayModal(id) {
+  const c = (DB.credits || []).find(x => x.id === id); if (!c) return;
+  const st = creditState(c), pays = DB.payMethods.filter(m => !isCreditPay(m)), nextLeft = st.next ? Math.round((st.next.amount - st.next.paid) * 100) / 100 : st.balance;
+  const due = Math.round((st.overdue || nextLeft) * 100) / 100;
+  modal(`<div class="modal-h"><div><h3>Abono · ${esc(c.customer.name)}</h3><div class="hint">Crédito #${c.n} · saldo ${money(st.balance)}</div></div><button class="btn icon ghost" data-close>${I.x}</button></div>
+    <form id="f" class="form">
+      <div class="full cr-quick">${[[nextLeft, st.next ? `Cuota ${st.next.n}` : "Saldo"], ...(st.overdue > nextLeft + 0.01 ? [[st.overdue, "Todo lo vencido"]] : []), [st.balance, "Todo el saldo"]].filter((x, i, a) => a.findIndex(y => Math.abs(y[0] - x[0]) < 0.01) === i).map(([v, l]) => `<button type="button" data-crq="${v}"><small>${l}</small><b>${money(v)}</b></button>`).join("")}</div>
+      <div class="field"><label>Monto del abono</label><input name="amount" type="number" min="0.01" max="${st.balance}" step="0.01" required inputmode="decimal" value="${due}"></div>
+      <div class="field"><label>Forma de pago</label><select name="method">${pays.map(m => `<option>${esc(m)}</option>`).join("")}</select></div>
+      <div class="field full"><label>Nota (opcional)</label><input name="note" placeholder="Ej. Abonó en la tienda"></div>
+      <div class="full cz-count"><span>Saldo después del abono</span><b id="crAfter"></b></div>
+      <button class="btn dark lg full">Registrar abono</button>
+    </form>`, f => {
+    const amount = Math.round((+f.get("amount") || 0) * 100) / 100;
+    if (amount <= 0 || amount > st.balance + 0.001) { toast(`El abono tiene que ser entre C$ 0.01 y ${money(st.balance)}`, true); return false; }
+    if (/^efectivo/i.test(f.get("method"))) { const cs = cashNow(); if (cs && !cs.open) { toast("Abrí la caja para recibir abonos en efectivo", true); return false; } }
+    let r; return act(async () => { r = await sbq(sb.rpc("credit_pay", { p_credit: id, p_amount: amount, p_method: f.get("method"), p_note: f.get("note") })); }, r ? "" : "Abono registrado")
+      .then(ok => { if (ok) setTimeout(() => { const cc = (DB.credits || []).find(x => x.id === id) || c, p = cc.payments.find(x => x.n === +r.number); if (p) showPaymentDoc(cc, p); }, 0); return ok; });
+  });
+  const upd = () => { const a = +$("#f").amount.value || 0; $("#crAfter").textContent = money(Math.max(0, st.balance - a)); document.querySelectorAll("[data-crq]").forEach(b => b.classList.toggle("on", Math.abs(+b.dataset.crq - a) < 0.01)); };
+  $("#f").amount.oninput = upd; $(".cr-quick").onclick = (e) => { const b = e.target.closest("[data-crq]"); if (b) { $("#f").amount.value = b.dataset.crq; upd(); } }; upd();
+}
+const showPaymentDoc = (c, p) => docModal(`Comprobante de abono #${p.n}`, `${esc(c.customer.name)} · saldo ${money(p.balanceAfter)}`, paymentDocHTML(c, p), paymentText(c, p), c.customer.phone);
+const showStatement = (c) => docModal("Estado de cuenta", `${esc(c.customer.name)} · Crédito #${c.n}`, statementDocHTML(c), statementText(c), c.customer.phone);
+
 /* ---------- Devoluciones desde la factura ----------
    La factura guarda lo original (x.orig) y la app trabaja con lo que quedó vendido:
    piezas menos devueltas y total menos lo reembolsado. Así panel, reportes y caja cuadran solos. */
@@ -1198,6 +1429,7 @@ function cashModal() {
       ${c.outs ? line("− Retiros", "− " + money(c.outs), "neg") : ""}
       ${c.expenses ? line("− Gastos pagados con la caja", "− " + money(c.expenses), "neg") : ""}
       ${c.refunds ? line("− Devoluciones en efectivo", "− " + money(c.refunds), "neg") : ""}
+      ${c.credit_cash ? line("+ Primas y abonos de créditos", money(c.credit_cash)) : ""}
       ${line("= Efectivo que debería haber", money(c.expected), "tot")}
     </div>
     ${(c.other || []).length ? `<div class="cz-other"><span class="hint">No están en la gaveta:</span>${c.other.map(o => `<span class="chip">${esc(o.method)} · ${money(o.total)}</span>`).join("")}</div>` : ""}
@@ -1521,6 +1753,7 @@ function exportCSV() {
 /* ---------- Configuración: tarjetas que abren su detalle ---------- */
 // Íconos de la librería Lucide (licencia ISC, vendor/lucide.js)
 const LI = (n, cls = "") => ((window.LUCIDE && window.LUCIDE[n]) || "").replace("<svg", `<svg class="li ${cls}" aria-hidden="true"`);
+I.creditos = LI("hand-coins");
 const CAT_TABLE = { categories: "categories", brands: "brands", payMethods: "payment_methods", expenseCats: "expense_categories" };
 const CAT = {
   tienda: { title: "Ajustes de la tienda", icon: "store", tone: "t-rose" },
@@ -1713,6 +1946,7 @@ const PERMS = [
   ["Pantallas", null],
   ["Panel", "v:panel", "Las ventas del día. Si no ve todas las ventas, ve solo las suyas."],
   ["Vender", "v:venta"],
+  ["Créditos (fiado y abonos)", "v:creditos", "Vender a crédito, registrar abonos y enviar estados de cuenta."],
   ["Inventario (stock)", "v:inventario"],
   ["Gastos", "v:gastos"],
   ["Reportes", "v:reportes"],
@@ -1740,12 +1974,12 @@ function permsHTML() {
   const pr = DB.roles[S.permRole] && S.permRole !== "propietaria" ? S.permRole : (editable[editable.length - 1] || [])[0];
   const mobile = `<div class="hide-d perm-m">
     <div class="seg perm-seg">${editable.map(([k, r]) => `<button data-permrole="${k}" class="${k === pr ? "on" : ""}">${esc(r.label)}</button>`).join("")}</div>
-    <div class="perm-list">${PERMS.map(([label, key, help]) => key === null ? `<div class="pl-grp">${label}</div>`
+    <div class="perm-list">${PERMS.filter(p => p[1] !== "v:creditos" || creditOn()).map(([label, key, help]) => key === null ? `<div class="pl-grp">${label}</div>`
       : `<div class="pl-row"><span class="pl-t"><b>${label}</b>${help ? `<small>${help}</small>` : ""}</span>${cell(pr, DB.roles[pr], key)}</div>`).join("")}</div>
     <div class="hint" style="padding:10px 2px 0">La propietaria siempre tiene todos los permisos.</div></div>`;
   return `<section class="card"><div class="card-h"><h2>Permisos por rol</h2><span class="hint">los cambios se aplican al instante</span></div>${mobile}
     <div class="tbl-wrap hide-m"><table class="perms"><thead><tr><th>Permiso</th>${roles.map(([, r]) => `<th class="c">${esc(r.label)}</th>`).join("")}</tr></thead><tbody>
-    ${PERMS.map(([label, key, help]) => key === null ? `<tr class="grp"><td colspan="${roles.length + 1}">${label}</td></tr>`
+    ${PERMS.filter(p => p[1] !== "v:creditos" || creditOn()).map(([label, key, help]) => key === null ? `<tr class="grp"><td colspan="${roles.length + 1}">${label}</td></tr>`
       : `<tr><td><b>${label}</b>${help ? `<span class="s">${help}</span>` : ""}</td>${roles.map(([k, r]) => `<td class="c">${cell(k, r, key)}</td>`).join("")}</tr>`).join("")}
     <tr><td><b>Usuarios y permisos</b><span class="s">Solo la propietaria.</span></td>${roles.map(([k]) => `<td class="c">${k === "propietaria" ? `<span class="chip green">Siempre</span>` : `<span class="chip">No</span>`}</td>`).join("")}</tr>
     </tbody></table></div></section>`;
@@ -1879,6 +2113,7 @@ function toast(msg, bad) { $("#toast-root").innerHTML = `<div class="toast ${bad
 /* ---------- Eventos ---------- */
 function bind() {
   const posQ0 = $("#posQ"); if (posQ0) posQ0.onkeydown = (e) => { if (e.key !== "Enter") return; const r = findByCode(e.target.value); if (r) { S.q = ""; addToCart(r.v.id, true); const n = $("#posQ"); n && n.focus(); } else if (/^\d{5,}$/.test(e.target.value.trim())) handleScan(e.target.value.trim()); };
+  const crQ = $("#crQ"); if (crQ) crQ.oninput = (e) => { S.crQ = e.target.value; const pos = e.target.selectionStart; render(); const n = $("#crQ"); n.focus(); n.setSelectionRange(pos, pos); };
   const posQ = $("#posQ"); if (posQ) posQ.oninput = (e) => { S.q = e.target.value; const pos = e.target.selectionStart; render(); const n = $("#posQ"); n.focus(); n.setSelectionRange(pos, pos); };
   const invQ = $("#invQ"); if (invQ) invQ.oninput = (e) => { S.invQ = e.target.value; const pos = e.target.selectionStart; render(); const n = $("#invQ"); n.focus(); n.setSelectionRange(pos, pos); };
   const sim = $("#simToggle"); if (sim) sim.onchange = (e) => { S.sim = e.target.checked; toast(S.sim ? "Simulando ventas de otros dispositivos…" : "Simulación detenida"); };
@@ -1886,13 +2121,16 @@ function bind() {
   app.querySelectorAll("[data-role]").forEach(s => s.onchange = (e) => { if (CLOUD) return act(() => sbq(sb.from("profiles").update({ role: e.target.value }).eq("id", e.target.dataset.role)), "Rol actualizado"); userById(e.target.dataset.role).role = e.target.value; save(); render(); toast("Rol actualizado"); });
 }
 document.addEventListener("click", (e) => {
-  const t = e.target.closest("[data-act],[data-add],[data-qty],[data-disc],[data-pay],[data-inv],[data-rep],[data-reptab],[data-photo],[data-lim],[data-toggle],[data-partner],[data-assign],[data-editprod],[data-sale-detail],[data-spk],[data-setpin],[data-erdet],[data-cashsess],[data-permrole],[data-edituser],[data-cattile],[data-catadd],[data-catedit],[data-catdel],[data-close]");
+  const t = e.target.closest("[data-act],[data-add],[data-qty],[data-disc],[data-pay],[data-inv],[data-rep],[data-reptab],[data-photo],[data-lim],[data-toggle],[data-partner],[data-assign],[data-editprod],[data-sale-detail],[data-spk],[data-setpin],[data-erdet],[data-cashsess],[data-credit],[data-crf],[data-crpay],[data-permrole],[data-edituser],[data-cattile],[data-catadd],[data-catedit],[data-catdel],[data-close]");
   if (!t) { if (e.target.classList.contains("sheet-ov")) return closeSheet(); if (e.target.classList.contains("overlay")) { closeModal(); if (S.cartOpen) render(); } return; }
   if (t.dataset.close != null) { if (t.closest(".cart-screen")) S.cartOpen = false; closeModal(); if (S.cartOpen) render(); return; }
   if (t.dataset.editprod) return editProdModal(t.dataset.editprod);
   if (t.dataset.setpin) return pinSetModal(t.dataset.setpin);
   if (t.dataset.erdet) return erDetailModal(t.dataset.erdet);
   if (t.dataset.cashsess) return cashSessionModal(t.dataset.cashsess);
+  if (t.dataset.credit && !t.dataset.act) return creditDetailModal(t.dataset.credit);
+  if (t.dataset.crf) { S.crF = t.dataset.crf; return render(); }
+  if (t.dataset.crpay) { const [cid, pid] = t.dataset.crpay.split("|"), c = (DB.credits || []).find(x => x.id === cid), p = c && c.payments.find(x => x.id === pid); if (p) return showPaymentDoc(c, p); return; }
   if (t.dataset.permrole) { S.permRole = t.dataset.permrole; return render(); }
   if (t.dataset.edituser) return editUserModal(t.dataset.edituser);
   if (t.dataset.saleDetail) return saleDetailModal(t.dataset.saleDetail);
@@ -1930,6 +2168,11 @@ document.addEventListener("click", (e) => {
   else if (a === "wa") waSend(t.dataset.sale);
   else if (a === "void") voidModal(t.dataset.sale);
   else if (a === "return") returnModal(t.dataset.sale);
+  else if (a === "crpay") creditPayModal(t.dataset.credit);
+  else if (a === "crstatement") { const c = (DB.credits || []).find(x => x.id === t.dataset.credit); if (c) showStatement(c); }
+  else if (a === "docwa") docWa();
+  else if (a === "docprint") printHTML(S.doc.html);
+  else if (a === "docshare") navigator.share({ title: S.doc.title, text: S.doc.text }).catch(() => {});
   else if (a === "caja") cashModal();
   else if (a === "cash-move") cashMoveModal(t.dataset.type);
   else if (a === "cash-count") cashCountModal();
@@ -1959,7 +2202,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $(".shee
 // ---------- Aviso de versión nueva ----------
 // La app instalada en el teléfono puede quedar abierta días con el código viejo en memoria.
 // Al volver a la app (y cada 10 min) se revisa si hay una versión publicada más nueva.
-const APP_V = 57;
+const APP_V = 58;
 let updShown = false;
 async function checkUpdate() {
   if (updShown || scannerParams()) return;
