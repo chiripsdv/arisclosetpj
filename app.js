@@ -1148,7 +1148,7 @@ function mapCredits(D, { cr, cu }) {
   D.customers = cu.map(x => ({ id: x.id, name: x.name, phone: x.phone || "", note: x.note || "" }));
   D.credits = cr.map(c => { const cust = one(c.customers) || {}, sale = one(c.sales) || {};
     return { id: c.id, n: +c.number, saleId: c.sale_id, saleN: sale.number ? +sale.number : null, saleAt: sale.created_at || c.created_at, seller: sale.seller_id || c.created_by,
-      customer: { id: cust.id, name: cust.name || "—", phone: cust.phone || "" }, total: +c.total, down: +c.down_payment, downMethod: c.down_method, financed: +c.financed,
+      customer: { id: cust.id, name: cust.name || "—", phone: cust.phone || "" }, total: +c.total, surchargePct: +(c.surcharge_pct || 0), surcharge: +(c.surcharge || 0), down: +c.down_payment, downMethod: c.down_method, financed: +c.financed,
       installments: c.installments, frequency: c.frequency, firstDue: c.first_due, status: c.status, at: c.created_at, by: c.created_by,
       cuotas: (c.credit_installments || []).sort((a, b) => a.n - b.n).map(q => ({ n: q.n, due: q.due_date, amount: +q.amount, paid: +q.paid })),
       payments: (c.credit_payments || []).sort((a, b) => a.created_at.localeCompare(b.created_at)).map(p => ({ id: p.id, n: +p.number, amount: +p.amount, method: p.method, note: p.note, balanceAfter: +p.balance_after, by: p.user_id, at: p.created_at })) }; });
@@ -1163,8 +1163,9 @@ function creditSaleModal() {
       <div class="field"><label>Clienta</label><input name="cname" list="custList" required autocomplete="off" placeholder="Nombre y apellido"></div>
       <div class="field"><label>Teléfono (WhatsApp)</label><input name="cphone" type="tel" inputmode="numeric" placeholder="8888 8888"></div>
       <div class="full cr-cust" id="crCust" hidden></div>
-      <div class="field"><label>Prima (opcional)</label><input name="down" type="number" min="0" step="0.01" value="0" inputmode="decimal"></div>
-      <div class="field"><label>Prima pagada con</label><select name="dmethod">${pays.map(m => `<option>${esc(m)}</option>`).join("")}</select></div>
+      <div class="full cr-plan-in cr-row3"><div class="field"><label>Recargo por crédito</label><div class="pct-in"><input name="sur" type="number" min="0" max="100" step="0.5" value="0" inputmode="decimal"><span>%</span></div></div>
+        <div class="field"><label>Prima (opcional)</label><input name="down" type="number" min="0" step="0.01" value="0" inputmode="decimal"></div>
+        <div class="field"><label>Prima pagada con</label><select name="dmethod">${pays.map(m => `<option>${esc(m)}</option>`).join("")}</select></div></div>
       <div class="full cr-plan-in"><div class="field"><label>Cuotas</label><input name="n" type="number" min="1" max="52" value="2" required inputmode="numeric"></div>
         <div class="field"><label>Frecuencia</label><select name="freq"><option value="semanal">Semanal</option><option value="quincenal" selected>Quincenal</option><option value="mensual">Mensual</option></select></div>
         <div class="field"><label>Primera cuota</label><input name="first" type="date" value="${first}" min="${today()}" required></div></div>
@@ -1173,23 +1174,26 @@ function creditSaleModal() {
     </form>`, f => {
     const name = f.get("cname").trim(), phone = String(f.get("cphone") || "").replace(/\D/g, ""), cust = (DB.customers || []).find(c => c.name.toLowerCase() === name.toLowerCase());
     const down = Math.max(0, Math.round((+f.get("down") || 0) * 100) / 100), n = Math.max(1, Math.min(52, Math.floor(+f.get("n") || 1)));
-    if (down >= total) { toast("La prima cubre todo: cobrala como venta de contado", true); return false; }
-    return cobrarCredit({ customer: cust ? { id: cust.id, phone } : { name, phone }, custName: cust ? cust.name : name, phone: phone || (cust ? cust.phone : ""), down, dmethod: f.get("dmethod"), n, freq: f.get("freq"), first: f.get("first") });
+    const sur = Math.max(0, Math.min(100, +f.get("sur") || 0)), grand = Math.round((total + Math.round(total * sur) / 100) * 100) / 100;
+    if (down >= grand) { toast("La prima cubre todo: cobrala como venta de contado", true); return false; }
+    return cobrarCredit({ sur, customer: cust ? { id: cust.id, phone } : { name, phone }, custName: cust ? cust.name : name, phone: phone || (cust ? cust.phone : ""), down, dmethod: f.get("dmethod"), n, freq: f.get("freq"), first: f.get("first") });
   });
   const upd = () => {
     const f = $("#f"); if (!f) return;
-    const down = Math.max(0, +f.down.value || 0), n = Math.max(1, Math.min(52, Math.floor(+f.n.value || 1))), fin = Math.round((total - down) * 100) / 100;
+    const sur = Math.max(0, Math.min(100, +f.sur.value || 0)), surAmt = Math.round(total * sur) / 100, grand = Math.round((total + surAmt) * 100) / 100;
+    const down = Math.max(0, +f.down.value || 0), n = Math.max(1, Math.min(52, Math.floor(+f.n.value || 1))), fin = Math.round((grand - down) * 100) / 100;
+    $(".modal .mh-t .hint").innerHTML = sur ? `Contado ${money(total)} · <b>a crédito ${money(grand)}</b> (+${sur} %)` : `Total de la venta ${money(total)}`;
     f.dmethod.closest(".field").style.opacity = down > 0 ? 1 : .45;
     if (fin <= 0) { $("#crPlan").innerHTML = `<div class="err">La prima cubre todo el total.</div>`; return; }
     const plan = creditPlan(fin, n, f.freq.value, f.first.value || today());
-    $("#crPlan").innerHTML = `<div class="cr-plan-h"><span>${down ? `Prima ${money(down)} · ` : ""}Financiado <b>${money(fin)}</b></span><span>${n} ${n === 1 ? "cuota" : "cuotas " + FREQ_PL[f.freq.value]}</span></div>
+    $("#crPlan").innerHTML = `<div class="cr-plan-h"><span>${sur ? `Recargo ${money(surAmt)} · ` : ""}${down ? `Prima ${money(down)} · ` : ""}Financiado <b>${money(fin)}</b></span><span>${n} ${n === 1 ? "cuota" : "cuotas " + FREQ_PL[f.freq.value]}</span></div>
       <div class="cr-plan-list">${plan.map(q => `<div><span class="cr-n">${q.n}</span><span>${dShort(q.due)}</span><b>${money(q.amount)}</b></div>`).join("")}</div>`;
     const cust = (DB.customers || []).find(c => c.name.toLowerCase() === f.cname.value.trim().toLowerCase());
     if (cust && !f.cphone.value) f.cphone.value = cust.phone;
     const owed = cust ? (DB.credits || []).filter(c => c.customer.id === cust.id && c.status === "activo") : [];
     $("#crCust").hidden = !cust; if (cust) $("#crCust").innerHTML = `${LI("circle-check")} Clienta registrada${owed.length ? ` · ya debe <b>${money(owed.reduce((a, c) => a + creditState(c).balance, 0))}</b> en ${owed.length} ${owed.length === 1 ? "crédito" : "créditos"}` : " · sin deudas"}`;
   };
-  ["down", "n", "freq", "first", "cname"].forEach(k => { $("#f")[k].addEventListener("input", upd); $("#f")[k].addEventListener("change", upd); });
+  ["sur", "down", "n", "freq", "first", "cname"].forEach(k => { $("#f")[k].addEventListener("input", upd); $("#f")[k].addEventListener("change", upd); });
   $("#f").freq.addEventListener("change", () => { const fq = $("#f").freq.value; $("#f").first.value = fq === "semanal" ? addDaysS(today(), 7) : fq === "mensual" ? addMonthsS(today(), 1) : addDaysS(today(), 15); upd(); });
   upd();
 }
@@ -1198,12 +1202,12 @@ async function cobrarCredit(o) {
   const p_discount = !disc ? null : disc.type === "manual" ? { type: "manual", pct: disc.pct } : disc.type === "codigo" ? { type: "codigo", code: disc.code } : { type: "pin", pct: disc.pct, pin: disc.pin };
   busy(true);
   try {
-    const r = await sbq(sb.rpc("register_credit_sale", { p_items: cart.map(c => ({ variant_id: c.vid, qty: c.qty })), p_discount, p_customer: o.customer, p_down: o.down, p_down_method: o.down > 0 ? o.dmethod : null, p_installments: o.n, p_frequency: o.freq, p_first_due: o.first }));
+    const r = await sbq(sb.rpc("register_credit_sale", { p_items: cart.map(c => ({ variant_id: c.vid, qty: c.qty })), p_discount, p_customer: o.customer, p_down: o.down, p_down_method: o.down > 0 ? o.dmethod : null, p_installments: o.n, p_frequency: o.freq, p_first_due: o.first, p_surcharge_pct: o.sur || 0 }));
     const sale = { id: r.id, n: +r.number, at: r.created_at, day: today(), seller: me.id, items: cart, subtotal: +r.subtotal, total: +r.total, pay: "Crédito", status: "cerrada", phone: o.phone,
       discount: disc ? { type: disc.type, pct: disc.pct, code: disc.code || null, by: disc.by || null, amount: +r.discount } : null };
     DB.sales.push(sale);
     DB.credits = DB.credits || [];
-    DB.credits.push({ id: r.credit_id, n: +r.credit_number, saleId: r.id, saleN: +r.number, saleAt: r.created_at, seller: me.id, customer: { id: r.customer_id, name: o.custName, phone: o.phone }, total: +r.total, down: o.down, downMethod: o.down > 0 ? o.dmethod : null,
+    DB.credits.push({ id: r.credit_id, n: +r.credit_number, saleId: r.id, saleN: +r.number, saleAt: r.created_at, seller: me.id, customer: { id: r.customer_id, name: o.custName, phone: o.phone }, total: +r.total, surchargePct: o.sur || 0, surcharge: +(r.surcharge || 0), down: o.down, downMethod: o.down > 0 ? o.dmethod : null,
       financed: +r.financed, installments: o.n, frequency: o.freq, firstDue: o.first, status: "activo", at: r.created_at, by: me.id, cuotas: creditPlan(+r.financed, o.n, o.freq, o.first), payments: [] });
     cart.forEach(c => { const x = varById(c.vid); if (x) x.v.stock -= c.qty; });
     S.cart = []; S.disc = null; S.pay = "Efectivo"; S.cartOpen = false;
@@ -1217,6 +1221,7 @@ function receiptCreditHTML(s) {
   const line = (l, r, cls = "") => `<div class="rc-row ${cls}"><span>${l}</span><span>${r}</span></div>`;
   return `<div class="rc-sep"></div><div class="rc-c"><b>VENTA A CRÉDITO #${c.n}</b></div>
     ${line("Cliente", esc(c.customer.name))}${c.customer.phone ? line("Teléfono", esc(c.customer.phone)) : ""}
+    ${c.surcharge ? line(`Recargo crédito ${c.surchargePct} %`, money(c.surcharge)) + line("<b>Total a crédito</b>", `<b>${money(c.total + c.surcharge)}</b>`) : ""}
     ${c.down ? line(`Prima (${esc(c.downMethod || "")})`, money(c.down)) : ""}${line("Saldo financiado", money(c.financed))}
     <div class="rc-c" style="margin-top:4px"><b>Plan de pagos · ${c.installments} ${c.installments === 1 ? "cuota" : "cuotas " + FREQ_PL[c.frequency]}</b></div>
     ${c.cuotas.map(q => line(`${q.n}. ${dShort(q.due)}`, money(q.amount))).join("")}
@@ -1224,7 +1229,7 @@ function receiptCreditHTML(s) {
 }
 function creditText(c) {
   if (!c) return [];
-  return ["", `VENTA A CRÉDITO #${c.n}`, `Cliente: ${c.customer.name}`, ...(c.down ? [`Prima: ${money(c.down)}`] : []), `Financiado: ${money(c.financed)}`, `Plan de pagos (${c.installments} ${FREQ_PL[c.frequency] || ""}):`, ...c.cuotas.map(q => `${q.n}. ${dShort(q.due)}  ${money(q.amount)}`)];
+  return ["", `VENTA A CRÉDITO #${c.n}`, `Cliente: ${c.customer.name}`, ...(c.surcharge ? [`Recargo ${c.surchargePct}%: ${money(c.surcharge)}`, `Total a crédito: ${money(c.total + c.surcharge)}`] : []), ...(c.down ? [`Prima: ${money(c.down)}`] : []), `Financiado: ${money(c.financed)}`, `Plan de pagos (${c.installments} ${FREQ_PL[c.frequency] || ""}):`, ...c.cuotas.map(q => `${q.n}. ${dShort(q.due)}  ${money(q.amount)}`)];
 }
 // --- Documentos para imprimir o mandar (comprobante de abono y estado de cuenta) ---
 function docHead(title, sub) {
@@ -1246,7 +1251,7 @@ function statementDocHTML(c) {
   const line = (l, r, cls = "") => `<div class="rc-row ${cls}"><span>${l}</span><span>${r}</span></div>`, st = creditState(c), t = today();
   return `<div class="receipt ${DB.settings.paper === "58" ? "w58" : "w80"}">${docHead("ESTADO DE CUENTA", new Date().toLocaleDateString("es", { day: "2-digit", month: "2-digit", year: "numeric" }))}
     ${line("Cliente", esc(c.customer.name))}${line("Crédito", `#${c.n} · Factura #${c.saleN || "—"}`)}${line("Fecha de compra", dShort(dayOf(new Date(c.saleAt))))}
-    <div class="rc-sep"></div>${line("Total de la compra", money(c.total))}${c.down ? line("Prima", "− " + money(c.down)) : ""}${line("Financiado", money(c.financed))}${line("Abonado", "− " + money(st.paid))}
+    <div class="rc-sep"></div>${line("Total de la compra", money(c.total))}${c.surcharge ? line(`Recargo crédito ${c.surchargePct} %`, money(c.surcharge)) : ""}${c.down ? line("Prima", "− " + money(c.down)) : ""}${line("Financiado", money(c.financed))}${line("Abonado", "− " + money(st.paid))}
     ${line("SALDO PENDIENTE", money(st.balance), "rc-total")}${st.overdue > 0 ? line("Vencido", money(st.overdue)) : ""}
     <div class="rc-sep"></div><div class="rc-c"><b>Cuotas</b></div>
     ${c.cuotas.map(q => line(`${q.n}. ${dShort(q.due)} ${q.paid >= q.amount - 0.001 ? "✓" : q.paid > 0 ? "(parcial)" : q.due < t ? "(vencida)" : ""}`, q.paid >= q.amount - 0.001 ? "pagada" : money(q.amount - q.paid))).join("")}
@@ -1254,7 +1259,7 @@ function statementDocHTML(c) {
     <div class="rc-sep"></div><div class="rc-foot">Cualquier consulta, escribinos.</div></div>`;
 }
 function paymentText(c, p) { const st = creditState(c); return [DB.settings.store.toUpperCase(), `Comprobante de abono #${p.n}`, new Date(p.at).toLocaleString("es"), `Cliente: ${c.customer.name}`, `Crédito #${c.n}`, "".padEnd(28, "-"), `Saldo anterior: ${money(p.balanceAfter + p.amount)}`, `Abono (${p.method}): ${money(p.amount)}`, `SALDO ACTUAL: ${money(p.balanceAfter)}`, ...(p.balanceAfter <= 0 ? ["¡Crédito cancelado! Gracias"] : st.next ? [`Próxima cuota: ${dShort(st.next.due)} · ${money(st.next.amount - st.next.paid)}`] : []), "", "¡Gracias por tu pago!"].join("\n"); }
-function statementText(c) { const st = creditState(c), t = today(); return [DB.settings.store.toUpperCase(), "ESTADO DE CUENTA", new Date().toLocaleDateString("es"), `Cliente: ${c.customer.name}`, `Crédito #${c.n} · Factura #${c.saleN || "—"}`, "".padEnd(28, "-"), `Total: ${money(c.total)}`, ...(c.down ? [`Prima: ${money(c.down)}`] : []), `Abonado: ${money(st.paid)}`, `SALDO PENDIENTE: ${money(st.balance)}`, ...(st.overdue > 0 ? [`Vencido: ${money(st.overdue)}`] : []), "", "Cuotas:", ...c.cuotas.map(q => `${q.n}. ${dShort(q.due)}  ${q.paid >= q.amount - 0.001 ? "pagada ✓" : money(q.amount - q.paid) + (q.due < t ? " (vencida)" : "")}`)].join("\n"); }
+function statementText(c) { const st = creditState(c), t = today(); return [DB.settings.store.toUpperCase(), "ESTADO DE CUENTA", new Date().toLocaleDateString("es"), `Cliente: ${c.customer.name}`, `Crédito #${c.n} · Factura #${c.saleN || "—"}`, "".padEnd(28, "-"), `Total: ${money(c.total + (c.surcharge || 0))}`, ...(c.down ? [`Prima: ${money(c.down)}`] : []), `Abonado: ${money(st.paid)}`, `SALDO PENDIENTE: ${money(st.balance)}`, ...(st.overdue > 0 ? [`Vencido: ${money(st.overdue)}`] : []), "", "Cuotas:", ...c.cuotas.map(q => `${q.n}. ${dShort(q.due)}  ${q.paid >= q.amount - 0.001 ? "pagada ✓" : money(q.amount - q.paid) + (q.due < t ? " (vencida)" : "")}`)].join("\n"); }
 function docModal(title, sub, html, text, phone) {
   S.doc = { html, text, title };
   modal(`<div class="modal-h"><div><h3>${title}</h3><div class="hint">${sub}</div></div><button class="btn icon ghost" data-close>${I.x}</button></div>
@@ -1301,6 +1306,7 @@ function creditDetailModal(id) {
     <div class="cr-sum"><div><small>Saldo</small><b>${money(st.balance)}</b></div><div><small>Abonado</small><b>${money(st.paid)}</b></div><div><small>Vencido</small><b class="${st.overdue ? "neg" : ""}">${money(st.overdue)}</b></div><div>${creditChip(c, st)}</div></div>
     <div class="cz">
       <div class="cz-row"><span>Total de la compra</span><b>${money(c.total)}</b></div>
+      ${c.surcharge ? `<div class="cz-row"><span>Recargo por crédito <small>${c.surchargePct} %</small></span><b>+ ${money(c.surcharge)}</b></div>` : ""}
       ${c.down ? `<div class="cz-row"><span>Prima <small>${esc(c.downMethod || "")}</small></span><b>− ${money(c.down)}</b></div>` : ""}
       <div class="cz-row"><span>Financiado <small>${c.installments} ${c.installments === 1 ? "cuota" : "cuotas " + FREQ_PL[c.frequency]}</small></span><b>${money(c.financed)}</b></div>
     </div>
@@ -1606,7 +1612,12 @@ function repData() {
   // líneas: el descuento de la factura se prorratea por línea según su peso
   const lines = []; s.forEach(x => { const f = x.subtotal ? x.total / x.subtotal : 1; x.items.forEach(i => lines.push({ ...i, sale: x, gross: i.price * i.qty, net: Math.round(i.price * i.qty * f), disc: Math.round(i.price * i.qty * (1 - f)), costT: i.cost * i.qty, partner: itemPartner(i), cat: (prodById(i.pid) || {}).cat || "—", brand: (prodById(i.pid) || {}).brand || "—" })); });
   const group = (key) => { const m = {}; lines.forEach(l => { const k = key(l); m[k] = m[k] || { k, q: 0, gross: 0, disc: 0, net: 0, cost: 0, n: new Set() }; const g = m[k]; g.q += l.qty; g.gross += l.gross; g.disc += l.disc; g.net += l.net; g.cost += l.costT; g.n.add(l.sale.id); }); return Object.values(m).map(g => ({ ...g, n: g.n.size, margin: g.net - g.cost, pct: g.net ? (g.net - g.cost) / g.net * 100 : 0 })).sort((a, b) => b.net - a.net); };
-  return { days, s, e, total, gross, cost, exp, disc, lines, group };
+  // Recargos de ventas a crédito del período (por socio, en proporción a lo que le toca de cada venta)
+  const sById = new Map(s.map(x => [x.id, x])), surList = (DB.credits || []).filter(c => c.surcharge > 0 && c.status !== "anulado" && sById.has(c.saleId)).map(c => {
+    const orig = DB.sales.find(x => x.id === c.saleId), part = sById.get(c.saleId), ratio = orig && orig.total ? part.total / orig.total : 1;
+    return { c, amount: Math.round(c.surcharge * ratio * 100) / 100 }; });
+  const sur = surList.reduce((a, x) => a + x.amount, 0);
+  return { days, s, e, total, gross, cost, exp, disc, lines, group, sur, surList };
 }
 // Estado de resultados: cada línea abre su detalle
 const erRow = (k, label, val, style = "") => `<button type="button" class="row er-row" data-erdet="${k}" style="${style}"><span>${label}</span><span class="er-v">${val}${LI("chevron-right", "er-go")}</span></button>`;
@@ -1637,14 +1648,17 @@ function erDetailModal(k) {
     const list = D.group(l => l.name);
     title = "Utilidad bruta por producto"; sum = total - cost; sumLbl = `margen ${total ? Math.round((total - cost) / total * 100) : 0} % sobre la venta neta`;
     body = list.map(x => row(esc(x.k), `${x.q} piezas · neto ${money(x.net)} − costo ${money(x.cost)} · margen ${Math.round(x.pct)} %`, money(x.margin), { cls: x.margin >= 0 ? "green" : "red" })).join("");
+  } else if (k === "sur") {
+    title = "Recargos por crédito"; sum = D.sur; sumLbl = `${D.surList.length} ${D.surList.length === 1 ? "venta" : "ventas"} a crédito con recargo`;
+    body = D.surList.map(({ c, amount }) => row(`${esc(c.customer.name)} · ${c.surchargePct} %`, `Crédito #${c.n} · Factura #${c.saleN || "—"} · venta ${money(c.total)}`, money(amount), { sale: c.saleId })).join("");
   } else if (k === "exp") {
     title = "Gastos operativos"; sum = -exp; sumLbl = `${e.length} ${e.length === 1 ? "pago" : "pagos"} en el período`;
     body = e.slice().sort((a, b) => b.at.localeCompare(a.at)).map(x => row(`${esc(x.note || x.cat)}${x.alloc ? ` <span class="chip spread">prorrateado</span>` : ""}`, x.alloc ? `${x.alloc.k} de ${x.alloc.n} días de un pago de ${money(x.alloc.full)} · ${esc(x.cat)} · ${esc(partnerById(x.partner || "shared").name)}` : `${fmtD(x.at)} · ${esc(x.cat)} · ${esc(partnerById(x.partner || "shared").name)} · registró ${esc(userById(x.by).name)}`, "− " + money(x.amount))).join("");
   } else {
-    const gp = total - cost, np = gp - exp;
+    const gp = total - cost, np = gp - exp + D.sur;
     title = "Utilidad neta"; sum = np; sumLbl = np >= 0 ? "lo que queda después de costos y gastos" : "los costos y gastos superan lo vendido";
     const byDay = D.days.slice().reverse().map(d => { const sd = s.filter(x => x.day === d), n = sd.reduce((a, x) => a + x.total, 0), c = sd.reduce((a, x) => a + x.items.reduce((b, i) => b + i.cost * i.qty, 0), 0), g = scopedExp(expFor([d])).reduce((a, x) => a + x.amount, 0); return { d, n, c, g, u: n - c - g }; }).filter(x => x.n || x.g);
-    body = `<div class="er-eq"><span>Utilidad bruta</span><b>${money(gp)}</b><span>− Gastos operativos</span><b>− ${money(exp)}</b><span class="t">= Utilidad neta</span><b class="t ${np >= 0 ? "green" : "red"}">${money(np)}</b></div>` +
+    body = `<div class="er-eq"><span>Utilidad bruta</span><b>${money(gp)}</b>${D.sur ? `<span>+ Recargos por crédito</span><b>${money(D.sur)}</b>` : ""}<span>− Gastos operativos</span><b>− ${money(exp)}</b><span class="t">= Utilidad neta</span><b class="t ${np >= 0 ? "green" : "red"}">${money(np)}</b></div>` +
       (byDay.length > 1 ? `<div class="pl-grp" style="padding:12px 2px 4px">Día por día</div>` + byDay.map(x => row(fmtD(x.d + "T12:00:00"), `neto ${money(x.n)} − costo ${money(x.c)}${x.g ? ` − gastos ${money(x.g)}` : ""}`, money(x.u), { cls: x.u >= 0 ? "green" : "red" })).join("") : "");
   }
   modal(`<div class="modal-h"><div><h3>${title}</h3><div class="hint">${S.partner === "all" ? "Consolidado" : esc(partnerById(S.partner).name)} · ${per}</div></div><button class="btn icon ghost" data-close>${I.x}</button></div>
@@ -1676,7 +1690,8 @@ function repView() {
     ${P ? `<section class="card"><div class="card-h"><h2>Estado de resultados del período</h2></div><div class="card-b list" style="padding-top:4px;padding-bottom:4px">
       ${erRow("gross", "Venta bruta", `<b>${money(gross)}</b>`)}${erRow("disc", "− Descuentos", `<b style="color:var(--red)">− ${money(disc)}</b>`)}${erRow("net", "= Venta neta", `<b>${money(total)}</b>`)}
       ${erRow("cost", "− Costo de mercadería vendida", `<b>− ${money(cost)}</b>`)}${erRow("gp", "= Utilidad bruta", `<b>${money(total - cost)}</b>`)}
-      ${erRow("exp", `− Gastos operativos (${e.length})`, `<b>− ${money(exp)}</b>`)}${erRow("np", `<span style="font-weight:700">= Utilidad neta</span>`, `<b style="color:${total - cost - exp >= 0 ? "var(--green)" : "var(--red)"};font-size:16px">${money(total - cost - exp)}</b>`, "border-top:2px solid var(--ink)")}
+      ${D.sur ? erRow("sur", `+ Recargos por crédito (${D.surList.length})`, `<b>${money(D.sur)}</b>`) : ""}
+      ${erRow("exp", `− Gastos operativos (${e.length})`, `<b>− ${money(exp)}</b>`)}${erRow("np", `<span style="font-weight:700">= Utilidad neta</span>`, `<b style="color:${total - cost - exp + D.sur >= 0 ? "var(--green)" : "var(--red)"};font-size:16px">${money(total - cost - exp + D.sur)}</b>`, "border-top:2px solid var(--ink)")}
       <div class="hint" style="padding:10px 0 4px">Tocá cualquier línea para ver de qué se compone.</div></div></section>` : ""}
     <section class="card"><div class="card-h"><h2>Ventas por día</h2></div><div class="card-b"><div class="mini-chart" style="height:120px">${perDay.map((v, i) => `<i class="${i === perDay.length - 1 ? "red" : ""}" style="height:${v / pmax * 100}%" title="${days[i]} · ${money(v)}"></i>`).join("")}</div>${chartX(days.map(d => days.length <= 7 ? dayShort(d) + " " + dayNum(d) : dayNum(d)), days.length > 14 ? 3 : 1)}</div></section>
     <div class="grid-2" style="grid-template-columns:repeat(auto-fit,minmax(300px,1fr))">
@@ -2211,7 +2226,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $(".shee
 // ---------- Aviso de versión nueva ----------
 // La app instalada en el teléfono puede quedar abierta días con el código viejo en memoria.
 // Al volver a la app (y cada 10 min) se revisa si hay una versión publicada más nueva.
-const APP_V = 59;
+const APP_V = 60;
 let updShown = false;
 async function checkUpdate() {
   if (updShown || scannerParams()) return;
