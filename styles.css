@@ -1279,3 +1279,5 @@ svg.li{width:20px;height:20px;flex-shrink:0;stroke-width:1.9}
 .pct-in{position:relative}
 .pct-in input{width:100%;padding-right:30px}
 .pct-in span{position:absolute;right:12px;top:50%;transform:translateY(-50%);color:var(--muted);font-weight:600;pointer-events:none}
+
+.more-btn{margin-top:4px}

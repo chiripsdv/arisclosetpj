@@ -253,7 +253,8 @@ async function uploadImg(bucket, path, dataUrl) {
 
 
 /* ---------- Estado UI ---------- */
-const S = { spk: (() => { try { return +localStorage.getItem("aris-spk") === 30 ? 30 : 7; } catch { return 7; } })(), sb: (() => { try { return localStorage.getItem("aris-sb") === "1"; } catch { return false; } })(), cart: [], disc: null, pay: "Efectivo", q: "", invFilter: "Todo", invQ: "", repRange: "hoy", sim: false, custom: false, partner: "all" };
+const PAGE = 30;
+const S = { vLim: PAGE, iLim: PAGE, spk: (() => { try { return +localStorage.getItem("aris-spk") === 30 ? 30 : 7; } catch { return 7; } })(), sb: (() => { try { return localStorage.getItem("aris-sb") === "1"; } catch { return false; } })(), cart: [], disc: null, pay: "Efectivo", q: "", invFilter: "Todo", invQ: "", repRange: "hoy", sim: false, custom: false, partner: "all" };
 const prodById = (id) => DB.products.find(p => p.id === id);
 const varById = (id) => { for (const p of DB.products) { const v = p.variants.find(v => v.id === id); if (v) return { p, v }; } return null; };
 const userById = (id) => DB.users.find(u => u.id === id) || { name: "—" };
@@ -731,6 +732,10 @@ function cartCalc() {
   if (S.disc) amount = Math.round(subtotal * S.disc.pct / 100);
   return { subtotal, amount, total: subtotal - amount };
 }
+// Con cientos de productos se dibujan de a poco: el celular no aguanta todas las tarjetas juntas
+function moreBtn(total, lim, act) {
+  return total > lim ? `<button class="btn outline block more-btn" data-act="${act}">Mostrar más · quedan ${total - lim}</button>` : "";
+}
 function ventaView() {
   const q = S.q.trim().toLowerCase();
   const prods = DB.products.filter(p => !q || (p.name + p.brand + p.cat + p.variants.map(v => v.code + v.size + v.color).join("")).toLowerCase().includes(q));
@@ -741,8 +746,9 @@ function ventaView() {
   <div class="content pos">
     <section class="stack" style="gap:12px">
       <div class="search full">${I.search}<input id="posQ" placeholder="Buscar producto, talla, color o código de barras" value="${esc(S.q)}" autocomplete="off" enterkeyhint="search"></div>
-      <div class="prod-grid">${prods.map(p => `<div class="prod">${ART.thumb(p, "big")}<b>${esc(p.name)}</b><span class="hint">${p.brand ? esc(p.brand) + " · " : ""}${esc(p.cat)}</span><span class="pr">${money(p.price)}</span>
+      <div class="prod-grid">${prods.slice(0, S.vLim).map(p => `<div class="prod">${ART.thumb(p, "big")}<b>${esc(p.name)}</b><span class="hint">${p.brand ? esc(p.brand) + " · " : ""}${esc(p.cat)}</span><span class="pr">${money(p.price)}</span>
         ${DB.partners.length > 1 ? `<span class="hint who" style="gap:6px">${pDot(p.partner)}${esc(partnerById(p.partner).name)}</span>` : ""}<div class="vars">${p.variants.map(v => `<button data-add="${v.id}" ${v.stock <= 0 ? "disabled" : ""} class="${v.stock <= DB.settings.lowStock ? "low" : ""}" title="Código ${esc(v.code)} · stock ${v.stock}">${esc(v.size)} ${esc(v.color)} · ${v.stock}</button>`).join("")}</div></div>`).join("") || `<div class="empty">Sin resultados</div>`}</div>
+      ${moreBtn(prods.length, S.vLim, "morev")}
     </section>
     <aside class="card cart-panel hide-m" style="padding:16px">${cartHTML()}</aside>
   </div>`;
@@ -946,7 +952,7 @@ function invView() {
   const q = S.invQ.trim().toLowerCase();
   let prods = DB.products.filter(p => inPartner(p) && (!q || (p.name + p.brand + p.cat + p.variants.map(v => v.code).join(" ")).toLowerCase().includes(q)));
   if (S.invFilter === "Stock bajo") prods = prods.filter(p => p.variants.some(v => v.stock <= DB.settings.lowStock));
-  else if (S.invFilter !== "Todo") { const shoes = ["Sandalias", "Tacones", "Tenis"], bags = ["Bolsos", "Carteras", "Accesorios"]; prods = prods.filter(p => S.invFilter === "Calzado" ? shoes.includes(p.cat) : S.invFilter === "Bolsos y accesorios" ? bags.includes(p.cat) : !shoes.includes(p.cat) && !bags.includes(p.cat)); }
+  else if (S.invFilter !== "Todo") { const shoes = ["Sandalias", "Tacones", "Tenis", "Zapatos"], bags = ["Bolsos", "Carteras", "Accesorios", "Billeteras", "Mochilas", "Cosméticos"]; prods = prods.filter(p => S.invFilter === "Calzado" ? shoes.includes(p.cat) : S.invFilter === "Bolsos y accesorios" ? bags.includes(p.cat) : !shoes.includes(p.cat) && !bags.includes(p.cat)); }
   const pieces = DB.products.filter(inPartner).reduce((a, p) => a + p.variants.reduce((b, v) => b + v.stock, 0), 0);
   const value = DB.products.filter(inPartner).reduce((a, p) => a + p.variants.reduce((b, v) => b + v.stock * p.cost, 0), 0);
   return topbar("Inventario", `${pieces} piezas${can("canSeeCost") ? " · valor al costo " + money(value) : ""}`, `${can("canStockIn") ? `<button class="btn" data-act="labels" title="Imprimir etiquetas con código de barras">${I.barcode}<span class="hide-m">Etiquetas</span></button><button class="btn" data-act="stockin">${I.plus}<span class="hide-m">Entrada</span></button>` : ""}${can("canEditCatalog") ? `<button class="btn dark" data-act="newprod">${I.plus}<span class="hide-m">Producto</span></button>` : ""}`) + `
@@ -954,8 +960,9 @@ function invView() {
     ${partnerSeg()}
     <div class="search full">${I.search}<input id="invQ" placeholder="Producto, marca, categoría o código" value="${esc(S.invQ)}"></div>
     <div class="seg">${["Todo", "Ropa", "Calzado", "Bolsos y accesorios", "Stock bajo"].map(f => `<button data-inv="${f}" class="${S.invFilter === f ? "on" + (f === "Stock bajo" ? " red" : "") : ""}">${f}${f === "Stock bajo" ? " · " + lowStockP().length : ""}</button>`).join("")}</div>
-    <div class="inv-grid">${prods.map(p => { const st = p.variants.reduce((a, v) => a + v.stock, 0); return `<div class="card inv-item"><div class="inv-top"><button class="art-btn" data-photo="${p.id}" title="${can("canEditCatalog") ? "Cambiar foto" : ""}" ${can("canEditCatalog") ? "" : "disabled"}>${ART.thumb(p, "sm")}</button><div class="i"><b>${esc(p.name)}</b><span>${p.brand ? esc(p.brand) + " · " : ""}${money(p.price)}${can("canSeeCost") ? " · costo " + money(p.cost) : ""}</span>${DB.partners.length > 1 ? `<span class="who" style="gap:6px;margin-top:3px">${pDot(p.partner)}${esc(partnerById(p.partner).name)}</span>` : ""}</div><div class="n"><b>${st}</b><span>en stock</span></div></div>
+    <div class="inv-grid">${prods.slice(0, S.iLim).map(p => { const st = p.variants.reduce((a, v) => a + v.stock, 0); return `<div class="card inv-item"><div class="inv-top"><button class="art-btn" data-photo="${p.id}" title="${can("canEditCatalog") ? "Cambiar foto" : ""}" ${can("canEditCatalog") ? "" : "disabled"}>${ART.thumb(p, "sm")}</button><div class="i"><b>${esc(p.name)}</b><span>${p.brand ? esc(p.brand) + " · " : ""}${money(p.price)}${can("canSeeCost") ? " · costo " + money(p.cost) : ""}</span>${DB.partners.length > 1 ? `<span class="who" style="gap:6px;margin-top:3px">${pDot(p.partner)}${esc(partnerById(p.partner).name)}</span>` : ""}</div><div class="n"><b>${st}</b><span>en stock</span></div></div>
       <div class="vchips">${p.variants.map(v => `<span class="chip ${v.stock === 0 ? "solid-red" : v.stock <= DB.settings.lowStock ? "red" : ""}" title="Código ${esc(v.code)}">${esc(v.size)} ${esc(v.color)} · ${v.stock}</span>`).join("")}</div>${can("canEditCatalog") ? `<button class="btn sm edit-btn" data-editprod="${p.id}">${I.edit} Editar</button>` : ""}</div>`; }).join("") || `<div class="empty">Sin productos</div>`}</div>
+    ${moreBtn(prods.length, S.iLim, "morei")}
   </div>`;
 }
 function stockInModal(preVid) {
@@ -2149,8 +2156,8 @@ function toast(msg, bad) { $("#toast-root").innerHTML = `<div class="toast ${bad
 function bind() {
   const posQ0 = $("#posQ"); if (posQ0) posQ0.onkeydown = (e) => { if (e.key !== "Enter") return; const r = findByCode(e.target.value); if (r) { S.q = ""; addToCart(r.v.id, true); const n = $("#posQ"); n && n.focus(); } else if (/^\d{5,}$/.test(e.target.value.trim())) handleScan(e.target.value.trim()); };
   const crQ = $("#crQ"); if (crQ) crQ.oninput = (e) => { S.crQ = e.target.value; const pos = e.target.selectionStart; render(); const n = $("#crQ"); n.focus(); n.setSelectionRange(pos, pos); };
-  const posQ = $("#posQ"); if (posQ) posQ.oninput = (e) => { S.q = e.target.value; const pos = e.target.selectionStart; render(); const n = $("#posQ"); n.focus(); n.setSelectionRange(pos, pos); };
-  const invQ = $("#invQ"); if (invQ) invQ.oninput = (e) => { S.invQ = e.target.value; const pos = e.target.selectionStart; render(); const n = $("#invQ"); n.focus(); n.setSelectionRange(pos, pos); };
+  const posQ = $("#posQ"); if (posQ) posQ.oninput = (e) => { S.q = e.target.value; S.vLim = PAGE; const pos = e.target.selectionStart; render(); const n = $("#posQ"); n.focus(); n.setSelectionRange(pos, pos); };
+  const invQ = $("#invQ"); if (invQ) invQ.oninput = (e) => { S.invQ = e.target.value; S.iLim = PAGE; const pos = e.target.selectionStart; render(); const n = $("#invQ"); n.focus(); n.setSelectionRange(pos, pos); };
   const sim = $("#simToggle"); if (sim) sim.onchange = (e) => { S.sim = e.target.checked; toast(S.sim ? "Simulando ventas de otros dispositivos…" : "Simulación detenida"); };
   app.querySelectorAll("[data-perm]").forEach(i => i.onchange = (e) => { const [k, key] = e.target.dataset.perm.split("|"); setPerm(k, key, e.target.checked); });
   app.querySelectorAll("[data-role]").forEach(s => s.onchange = (e) => { if (CLOUD) return act(() => sbq(sb.from("profiles").update({ role: e.target.value }).eq("id", e.target.dataset.role)), "Rol actualizado"); userById(e.target.dataset.role).role = e.target.value; save(); render(); toast("Rol actualizado"); });
@@ -2180,7 +2187,7 @@ document.addEventListener("click", (e) => {
   if (t.dataset.disc) return applyManual(+t.dataset.disc);
   if (t.dataset.pay) { S.pay = t.dataset.pay; return render(); }
   if (t.dataset.paymode) { if (t.dataset.paymode === "credito") { if (!isCreditPay(S.pay)) S.lastPay = S.pay; S.pay = DB.payMethods.find(isCreditPay) || S.pay; } else if (isCreditPay(S.pay)) S.pay = S.lastPay && !isCreditPay(S.lastPay) ? S.lastPay : (DB.payMethods.find(m => /^efectivo/i.test(m)) || DB.payMethods[0]); return render(); }
-  if (t.dataset.inv) { S.invFilter = t.dataset.inv; return render(); }
+  if (t.dataset.inv) { S.invFilter = t.dataset.inv; S.iLim = PAGE; return render(); }
   if (t.dataset.rep) { S.repRange = t.dataset.rep; return render(); }
   if (t.dataset.reptab) { S.repTab = t.dataset.reptab; return render(); }
   if (t.dataset.lim) { if (me.role !== "propietaria") return; const [k, d] = t.dataset.lim.split("|"); if (k === "propietaria") return; DB.roles[k].maxDisc = Math.min(100, Math.max(0, DB.roles[k].maxDisc + +d));
@@ -2228,6 +2235,8 @@ document.addEventListener("click", (e) => {
   else if (a === "install") { if (deferredInstall) { closeModal(); doInstall(); } else installSheet(); }
   else if (a === "install-later") { try { localStorage.setItem(INSTALL_LATER, Date.now()); } catch {} closeSheet(); }
   else if (a === "stockin") stockInModal();
+  else if (a === "morev") { S.vLim += PAGE * 2; render(); }
+  else if (a === "morei") { S.iLim += PAGE * 2; render(); }
   else if (a === "newprod") newProdModal();
   else if (a === "newexp") newExpModal();
   else if (a === "newuser") newUserModal();
@@ -2238,7 +2247,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $(".shee
 // ---------- Aviso de versión nueva ----------
 // La app instalada en el teléfono puede quedar abierta días con el código viejo en memoria.
 // Al volver a la app (y cada 10 min) se revisa si hay una versión publicada más nueva.
-const APP_V = 61;
+const APP_V = 62;
 let updShown = false;
 async function checkUpdate() {
   if (updShown || scannerParams()) return;
