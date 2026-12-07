@@ -717,6 +717,14 @@ function myPanelView() {
 }
 
 /* ---------- Punto de venta ---------- */
+// Contado o crédito; las formas de pago de contado se acomodan en filas si son muchas
+function payPicker() {
+  const credit = creditOn() ? DB.payMethods.find(isCreditPay) : null, cash = DB.payMethods.filter(m => !isCreditPay(m)), onCredit = credit && isCreditPay(S.pay);
+  const icon = (m) => /^efectivo/i.test(m) ? I.cash : /tarjeta/i.test(m) ? I.card : I.transfer;
+  return `${credit ? `<div class="pay-mode"><button data-paymode="contado" class="${onCredit ? "" : "on"}">${I.cash}<span>Contado</span></button><button data-paymode="credito" class="${onCredit ? "on" : ""}">${LI("hand-coins")}<span>Crédito</span></button></div>` : ""}
+    ${onCredit ? `<div class="pay-credit">${LI("hand-coins")}<span>Al tocar <b>Vender a crédito</b> se piden la clienta, la prima y las cuotas.</span></div>`
+      : `<div class="pay ${cash.length > 3 ? "many" : ""}">${cash.map(m => `<button data-pay="${esc(m)}" class="${S.pay === m ? "on" : ""}">${icon(m)}<span>${esc(m)}</span></button>`).join("")}</div>`}`;
+}
 function cartCalc() {
   const subtotal = S.cart.reduce((a, c) => a + c.price * c.qty, 0);
   let amount = 0;
@@ -757,8 +765,8 @@ function cartFootHTML() {
       ${S.disc ? `<div class="hint">Aplicado: ${S.disc.type === "codigo" ? "código " + esc(S.disc.code) + " (" + S.disc.pct + " %)" : S.disc.pct + " %" + (S.disc.type === "pin" ? " autorizado por " + esc(userById(S.disc.by).name) : "")} · <a href="#" data-act="nodisc" style="color:var(--red);font-weight:600">quitar</a></div>` : ""}
     </div>
     <div class="totals"><div><span>Subtotal</span><span>${money(subtotal)}</span></div>${amount ? `<div class="d"><span>Descuento ${S.disc.pct} %</span><span>− ${money(amount)}</span></div>` : ""}</div>
-    <div class="pay">${DB.payMethods.filter(m => !isCreditPay(m) || creditOn()).map(m => `<button data-pay="${esc(m)}" class="${S.pay === m ? "on" : ""}">${m === "Efectivo" ? I.cash : m === "Tarjeta" ? I.card : isCreditPay(m) ? LI("hand-coins") : I.transfer}<span>${esc(m)}</span></button>`).join("")}</div>
-    <button class="cobrar" data-act="cobrar" ${!S.cart.length ? "disabled" : ""}><span>Cobrar</span><span>${money(total)}</span></button>`;
+    ${payPicker()}
+    <button class="cobrar" data-act="cobrar" ${!S.cart.length ? "disabled" : ""}><span>${isCreditPay(S.pay) ? "Vender a crédito" : "Cobrar"}</span><span>${money(total)}</span></button>`;
 }
 function cartHTML() {
   const n = cartCount();
@@ -2121,7 +2129,7 @@ function bind() {
   app.querySelectorAll("[data-role]").forEach(s => s.onchange = (e) => { if (CLOUD) return act(() => sbq(sb.from("profiles").update({ role: e.target.value }).eq("id", e.target.dataset.role)), "Rol actualizado"); userById(e.target.dataset.role).role = e.target.value; save(); render(); toast("Rol actualizado"); });
 }
 document.addEventListener("click", (e) => {
-  const t = e.target.closest("[data-act],[data-add],[data-qty],[data-disc],[data-pay],[data-inv],[data-rep],[data-reptab],[data-photo],[data-lim],[data-toggle],[data-partner],[data-assign],[data-editprod],[data-sale-detail],[data-spk],[data-setpin],[data-erdet],[data-cashsess],[data-credit],[data-crf],[data-crpay],[data-permrole],[data-edituser],[data-cattile],[data-catadd],[data-catedit],[data-catdel],[data-close]");
+  const t = e.target.closest("[data-act],[data-add],[data-qty],[data-disc],[data-pay],[data-paymode],[data-inv],[data-rep],[data-reptab],[data-photo],[data-lim],[data-toggle],[data-partner],[data-assign],[data-editprod],[data-sale-detail],[data-spk],[data-setpin],[data-erdet],[data-cashsess],[data-credit],[data-crf],[data-crpay],[data-permrole],[data-edituser],[data-cattile],[data-catadd],[data-catedit],[data-catdel],[data-close]");
   if (!t) { if (e.target.classList.contains("sheet-ov")) return closeSheet(); if (e.target.classList.contains("overlay")) { closeModal(); if (S.cartOpen) render(); } return; }
   if (t.dataset.close != null) { if (t.closest(".cart-screen")) S.cartOpen = false; closeModal(); if (S.cartOpen) render(); return; }
   if (t.dataset.editprod) return editProdModal(t.dataset.editprod);
@@ -2144,6 +2152,7 @@ document.addEventListener("click", (e) => {
   if (t.dataset.qty) { const [v, d] = t.dataset.qty.split("|"); return setQty(v, +d); }
   if (t.dataset.disc) return applyManual(+t.dataset.disc);
   if (t.dataset.pay) { S.pay = t.dataset.pay; return render(); }
+  if (t.dataset.paymode) { if (t.dataset.paymode === "credito") { if (!isCreditPay(S.pay)) S.lastPay = S.pay; S.pay = DB.payMethods.find(isCreditPay) || S.pay; } else if (isCreditPay(S.pay)) S.pay = S.lastPay && !isCreditPay(S.lastPay) ? S.lastPay : (DB.payMethods.find(m => /^efectivo/i.test(m)) || DB.payMethods[0]); return render(); }
   if (t.dataset.inv) { S.invFilter = t.dataset.inv; return render(); }
   if (t.dataset.rep) { S.repRange = t.dataset.rep; return render(); }
   if (t.dataset.reptab) { S.repTab = t.dataset.reptab; return render(); }
@@ -2202,7 +2211,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $(".shee
 // ---------- Aviso de versión nueva ----------
 // La app instalada en el teléfono puede quedar abierta días con el código viejo en memoria.
 // Al volver a la app (y cada 10 min) se revisa si hay una versión publicada más nueva.
-const APP_V = 58;
+const APP_V = 59;
 let updShown = false;
 async function checkUpdate() {
   if (updShown || scannerParams()) return;
