@@ -152,7 +152,7 @@ async function cloudLoad() {
     sbq(sb.from("payment_methods").select("*").eq("active", true).order("sort").order("id")),
     sbq(sb.from("expense_categories").select("*").order("sort").order("id")),
     sbq(sb.from("discount_codes").select("*").eq("active", true).order("created_at")),
-    sbAll(() => sb.from("products").select("*, product_costs(cost), variants(*)").eq("active", true).order("created_at").order("id")),
+    sbAll(() => sb.from("products").select("*, product_costs(cost, purchase, shipping), variants(*)").eq("active", true).order("created_at").order("id")),
     loadSales(sinceDay),
     sbAll(() => sb.from("stock_moves").select("*, sales(number)").gte("created_at", since.toISOString()).order("id")),
     loadExpenses(sinceDay),
@@ -172,7 +172,7 @@ async function cloudLoad() {
   D.payMethods = pays.map(p => p.name);
   D.discountCodes = codes.map(c => ({ code: c.code, pct: +c.pct, maxUses: c.max_uses, uses: c.uses, active: c.active, validFrom: c.valid_from, validTo: c.valid_to }));
   D.products = prods.map(p => ({ id: p.id, partner: p.partner_id, name: p.name, cat: CL.catName[p.category_id] || "", brand: CL.brandName[p.brand_id] || "", price: +p.price,
-    cost: one(p.product_costs) ? +one(p.product_costs).cost : 0, photo: photoUrl(p.photo_path), photoPath: p.photo_path,
+    cost: one(p.product_costs) ? +one(p.product_costs).cost : 0, purchase: one(p.product_costs) ? +(one(p.product_costs).purchase ?? one(p.product_costs).cost) : 0, shipping: one(p.product_costs) ? +(one(p.product_costs).shipping || 0) : 0, photo: photoUrl(p.photo_path), photoPath: p.photo_path,
     variants: (p.variants || []).filter(v => v.active).sort((a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id)).map(v => ({ id: v.id, size: v.size, color: v.color, code: v.barcode, stock: v.stock })) }));
   D.sales = sales.map(s => ({ id: s.id, n: +s.number, at: s.created_at, day: s.day, seller: s.seller_id, subtotal: +s.subtotal, total: +s.total, pay: s.payment_method, status: s.status, phone: s.customer_phone || "",
     discount: s.discount_type ? { type: s.discount_type, pct: +s.discount_pct, amount: +s.discount_amount, code: s.discount_code, by: s.authorized_by } : null,
@@ -1007,7 +1007,7 @@ function editProdModal(id) {
     <div class="field full"><label>Nombre</label><input name="name" required value="${esc(p.name)}"></div>
     <div class="field"><label>Categoría</label><select name="cat">${DB.categories.map(c => `<option ${c === p.cat ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
     <div class="field"><label>Marca</label><select name="brand"><option value="">Sin marca</option>${DB.brands.map(c => `<option ${c === p.brand ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></div>
-    ${can("canSeeCost") ? `<div class="field"><label>Costo</label><input name="cost" type="number" min="0" required value="${p.cost}"></div>` : `<input type="hidden" name="cost" value="${p.cost}">`}
+    ${can("canSeeCost") ? costFields(p) : ""}
     <div class="field"><label>Precio de venta</label><input name="price" type="number" min="0" required value="${p.price}"></div>
     <div class="field full"><label>Socio dueño</label><select name="partner">${partnerOpts(p.partner)}</select></div>
     <div class="field full"><label>Tallas y colores</label>
@@ -1028,9 +1028,9 @@ function editProdModal(id) {
       // Variantes quitadas que tenían unidades: se bajan a cero con un ajuste (queda en el kárdex)
       for (const v of p.variants) if (v.stock > 0 && !rows.some(r => r.id === v.id)) await sbq(sb.rpc("stock_in", { p_variant: v.id, p_qty: -v.stock, p_type: "ajuste", p_note: "Variante eliminada" }));
       await sbq(sb.rpc("save_product", { p: Object.assign({ id: p.id, name: f.get("name").trim(), category_id: CL.catId[f.get("cat")] || null, brand_id: CL.brandId[f.get("brand")] || null, partner_id: f.get("partner"), price: +f.get("price") },
-      can("canSeeCost") ? { cost: +f.get("cost") } : {}, { variants: rows.map(r => ({ id: r.id === "new" ? null : r.id, size: r.size, color: r.color, barcode: r.code || null })) }) }));
+      can("canSeeCost") ? costOf(f) : {}, { variants: rows.map(r => ({ id: r.id === "new" ? null : r.id, size: r.size, color: r.color, barcode: r.code || null })) }) }));
     }, "Producto actualizado");
-    Object.assign(p, { name: f.get("name").trim(), cat: f.get("cat"), brand: f.get("brand"), cost: +f.get("cost"), price: +f.get("price"), partner: f.get("partner") });
+    Object.assign(p, { name: f.get("name").trim(), cat: f.get("cat"), brand: f.get("brand"), price: +f.get("price"), partner: f.get("partner") }, can("canSeeCost") ? costOf(f) : {});
     p.variants = rows.map(r => { const v = p.variants.find(x => x.id === r.id) || { id: uid(), stock: 0 }; return Object.assign(v, { size: r.size, color: r.color, code: r.code || newCode() }); });
     save(); render(); toast("Producto actualizado");
   });
@@ -1052,6 +1052,18 @@ function codeFieldKeys() {
     if (all[i + 1]) all[i + 1].focus();
   });
 }
+// Costo = precio de compra + envío (lo que costó traer la prenda hasta la tienda)
+function costFields(p) {
+  const buy = p ? (p.purchase ?? p.cost) : "", ship = p ? (p.shipping || 0) : "";
+  return `<div class="field"><label>Precio de compra</label><input name="purchase" type="number" min="0" step="any" required value="${buy}" data-costin></div>
+    <div class="field"><label>Envío</label><input name="shipping" type="number" min="0" step="any" value="${ship}" placeholder="0" data-costin></div>
+    <div class="field"><label>Costo unitario <span class="hint">compra + envío</span></label><div class="cost-sum" id="costSum">${money((+buy || 0) + (+ship || 0))}</div></div>`;
+}
+function costOf(f) { const purchase = +f.get("purchase") || 0, shipping = +f.get("shipping") || 0; return { purchase, shipping, cost: purchase + shipping }; }
+document.addEventListener("input", (e) => {
+  if (!e.target.matches("[data-costin]")) return;
+  const f = e.target.form, o = $("#costSum"); if (f && o) o.textContent = money((+f.purchase.value || 0) + (+f.shipping.value || 0));
+});
 // Nuevo producto: cada fila es una prenda distinta (talla + color) con su cantidad y su código
 function newProdModal() {
   const stockOk = can("canStockIn");
@@ -1068,7 +1080,7 @@ function newProdModal() {
   <div class="field"><label>Categoría</label><select name="cat">${DB.categories.map(c => `<option>${esc(c)}</option>`).join("")}</select></div>
   <div class="field"><label>Marca</label><select name="brand">${DB.brands.length ? "" : `<option value="">Sin marca</option>`}${DB.brands.map(c => `<option>${esc(c)}</option>`).join("")}</select></div>
   <div class="field full"><label>Socio dueño</label><select name="partner">${partnerOpts(S.partner !== "all" ? S.partner : DB.partners[0].id)}</select></div>
-  ${can("canSeeCost") ? `<div class="field"><label>Costo</label><input name="cost" type="number" min="0" required></div>` : `<input type="hidden" name="cost" value="0"><div class="field"><label>Costo</label><span class="hint" style="padding-top:10px">Lo completa la propietaria.</span></div>`}
+  ${can("canSeeCost") ? costFields(null) : `<div class="field"><label>Costo</label><span class="hint" style="padding-top:10px">Lo completa la propietaria.</span></div>`}
   <div class="field"><label>Precio de venta</label><input name="price" type="number" min="0" required></div>
   <div class="field full"><label>Tallas y colores que llegaron</label>
     <div class="vgen"><input id="genS" placeholder="Tallas: S, M, L"><input id="genC" placeholder="Colores: Negro, Azul"><button type="button" class="btn sm" id="genGo">Combinar</button></div>
@@ -1087,9 +1099,9 @@ function newProdModal() {
     const clash = codes.find(c => findByCode(c)); if (clash) { toast(`El código ${clash} ya lo usa otra prenda`, true); return false; }
     const name = f.get("name").trim(), units = rows.reduce((a, r) => a + r.qty, 0);
     const msg = `"${name}" creado: ${rows.length} ${rows.length === 1 ? "variante" : "variantes"}${units ? `, ${units} ${units === 1 ? "unidad" : "unidades"}` : ""}`;
-    if (CLOUD) return act(() => sbq(sb.rpc("save_product", { p: { name, category_id: CL.catId[f.get("cat")] || null, brand_id: CL.brandId[f.get("brand")] || null, partner_id: f.get("partner"), price: +f.get("price"), cost: +f.get("cost"),
+    if (CLOUD) return act(() => sbq(sb.rpc("save_product", { p: { name, category_id: CL.catId[f.get("cat")] || null, brand_id: CL.brandId[f.get("brand")] || null, partner_id: f.get("partner"), price: +f.get("price"), ...(can("canSeeCost") ? costOf(f) : { cost: 0 }),
       variants: rows.map(r => ({ size: r.size, color: r.color, barcode: r.code || null, initial_stock: r.qty })) } })), msg);
-    const p = { id: uid(), partner: f.get("partner"), name, cat: f.get("cat"), brand: f.get("brand"), cost: +f.get("cost"), price: +f.get("price"), variants: [] };
+    const p = Object.assign({ id: uid(), partner: f.get("partner"), name, cat: f.get("cat"), brand: f.get("brand"), cost: 0, purchase: 0, shipping: 0, price: +f.get("price"), variants: [] }, can("canSeeCost") ? costOf(f) : {});
     DB.products.push(p);
     rows.forEach(r => p.variants.push({ id: uid(), size: r.size, color: r.color, stock: r.qty, code: r.code || newCode() }));
     save(); render(); toast(msg);
@@ -2226,7 +2238,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && $(".shee
 // ---------- Aviso de versión nueva ----------
 // La app instalada en el teléfono puede quedar abierta días con el código viejo en memoria.
 // Al volver a la app (y cada 10 min) se revisa si hay una versión publicada más nueva.
-const APP_V = 60;
+const APP_V = 61;
 let updShown = false;
 async function checkUpdate() {
   if (updShown || scannerParams()) return;
